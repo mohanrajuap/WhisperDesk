@@ -1297,7 +1297,7 @@ function syncEngine(s){
     s.engines.forEach(t => {
       const o = document.createElement('option');
       o.value = t; o.textContent = (t === 'offline') ? 'Offline (local)'
-                                                     : 'Online (Grok)';
+                                                     : 'Online (cloud)';
       sel.appendChild(o);
     });
     enginesBuilt = true;
