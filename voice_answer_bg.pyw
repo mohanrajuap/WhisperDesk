@@ -1,0 +1,1674 @@
+"""
+Voice Answer (voice + keyboard input) - Windows.
+
+Two ways to ask the local LLM, controlled on the PC; the answer shows on your
+phone (open the address in PHONE_URL.txt on the same Wi-Fi). Runs offline.
+
+  VOICE:  hold  Right Ctrl  for 2s -> starts recording your system audio.
+          release Right Ctrl        -> transcribe + send to the LLM.
+  TEXT :  hold  Caps Lock   for 2s -> enter keyboard-typing mode.
+          type your question, then press Enter TWICE to send. Esc cancels.
+
+Also available on the PC: a Start/Stop button and Ctrl+Alt+R (voice toggle).
+Quit with Ctrl+Alt+Q. This is a normal, visible process in Task Manager.
+
+Note: while in TEXT mode, keystrokes are captured for your question and blocked
+from other apps until you send (Enter x2) or cancel (Esc). If keystrokes leak
+into other apps, run it "as administrator". The laptop FN key cannot be used by
+any software, which is why TEXT mode uses Caps Lock.
+
+Run:  pythonw voice_answer_bg.pyw
+"""
+
+import os
+import sys
+import json
+import time
+import wave
+import socket
+import logging
+import tempfile
+import threading
+from urllib.parse import urlparse, parse_qs
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import queue
+import requests
+import tkinter as tk
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+# --------------------------- paths & logging ------------------------------- #
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+logging.basicConfig(
+    filename=os.path.join(BASE_DIR, "voice_answer.log"),
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)s  %(message)s",
+)
+log = logging.getLogger("voice_answer")
+
+try:
+    import pyaudiowpatch as pyaudio
+except ImportError:
+    log.error("pyaudiowpatch not installed. Run: pip install PyAudioWPatch")
+    sys.exit(1)
+
+try:
+    from faster_whisper import WhisperModel
+except ImportError:
+    log.error("faster-whisper not installed. Run: pip install faster-whisper")
+    sys.exit(1)
+
+# ----------------------------- Configuration ------------------------------- #
+
+# All settings live in config.json (created next to this file on first run).
+# Edit it and restart the app to change keys, hold time, model, etc.
+DEFAULT_CONFIG = {
+    "voice_key": "right ctrl",     # hold this to talk
+    "text_key": "caps lock",       # hold this to type
+    "hold_seconds": 0.8,           # how long to hold before it activates
+    "enters_to_send": 2,           # presses of Enter that end typing
+    "whisper_model": "base",       # tiny | base | small
+    "ollama_model": "llama3.2:3b",
+    "ollama_url": "http://localhost:11434/api/chat",
+    "web_port": 8600,
+    "hotkey_toggle": "ctrl+alt+r",
+    "hotkey_quit": "ctrl+alt+q",
+    "default_topic": "General",
+    # Topic -> context automatically added before your question. Add your own.
+    "topics": {
+        "General": "",
+        "Unix": "This is a question about the Unix/Linux operating system. "
+                "Answer in that context.",
+        "Unix commands": "This is a question about Unix/Linux shell commands. "
+                         "Give the exact command(s) with a short explanation.",
+        "SQL": "This is a question about SQL and relational databases. Answer "
+               "in that context.",
+        "SQL query": "This is a request for an SQL query. Provide the query "
+                     "plus a brief explanation.",
+        "Shell scripting": "This is a question about shell/bash scripting. "
+                           "Provide script code where relevant.",
+        "Programming": "This is a programming/coding question. Treat ambiguous "
+                       "questions as programming questions.",
+        "Python": "This is a Python programming question. Answer with idiomatic "
+                  "Python 3 code.",
+        "Java": "This is a Java programming question. Answer with modern Java "
+                "code.",
+        "JavaScript": "This is a JavaScript question. Answer with modern "
+                      "ES2020+ code; note Node vs browser when it matters.",
+        "TypeScript": "This is a TypeScript question. Answer with typed, "
+                      "modern TypeScript.",
+        "C": "This is a C programming question. Answer with standard C code.",
+        "C++": "This is a C++ programming question. Answer with modern C++ "
+               "(C++17 or later).",
+        "C#": "This is a C# / .NET question. Answer with modern C# code.",
+        "Go": "This is a Go (golang) question. Answer with idiomatic Go.",
+        "Rust": "This is a Rust question. Answer with safe, idiomatic Rust.",
+        "Ruby": "This is a Ruby question. Answer with idiomatic Ruby.",
+        "PHP": "This is a PHP question. Answer with modern PHP.",
+        "Swift": "This is a Swift question. Answer with modern Swift.",
+        "Kotlin": "This is a Kotlin question. Answer with idiomatic Kotlin.",
+        "HTML/CSS": "This is an HTML/CSS front-end question. Answer with "
+                    "semantic HTML and modern CSS.",
+        "React": "This is a React question. Answer with modern function "
+                 "components and hooks.",
+        "Docker/DevOps": "This is a Docker/DevOps/containers question. Give "
+                         "exact commands or Dockerfile/YAML where relevant.",
+        "Git": "This is a Git version-control question. Give the exact git "
+               "command(s) with a short explanation.",
+    },
+    "default_answer_mode": "General",
+    # Answer style, added to the system prompt.
+    "answer_modes": {
+        "General": "",
+        "Interview": "Answer concisely, as if speaking aloud in a job "
+                     "interview: give the direct answer first in 1-2 sentences, "
+                     "then at most 2-3 short points. Keep it brief; avoid long "
+                     "explanations or big code dumps unless essential.",
+        "Study": "Answer in a thorough, educational way: explain the concept "
+                 "clearly, give a simple example, and briefly say why it works "
+                 "so the user can learn it well.",
+    },
+    # Engine: "offline" uses local Ollama, "online" uses a cloud API (Grok/xAI
+    # or any OpenAI-compatible endpoint).
+    "engine": "offline",
+    "online_api_url": "https://api.x.ai/v1/chat/completions",
+    "online_api_key": "",
+    "online_model": "grok-4.5",
+    # Live mode: continuously listen and auto-answer each spoken utterance.
+    "live_threshold": 500,     # loudness above this counts as speech
+    "live_silence_ms": 1000,   # this much silence ends an utterance
+    "live_min_ms": 500,        # ignore utterances shorter than this
+    "live_max_ms": 7000,       # force-answer after this much continuous audio
+    # Speed / accuracy tuning.
+    "ollama_keep_alive": "30m",   # keep the model in RAM this long after use
+    "max_answer_tokens": 400,     # hard cap on answer length (0 = unlimited)
+    "llm_temperature": 0.3,       # low = factual/consistent, high = creative
+    "whisper_language": "en",     # force transcript language ("" = auto)
+    # Comma-separated technical terms fed to Whisper as a hint so it stops
+    # mangling them. Add your own domain words here.
+    "whisper_vocab": "grep, awk, sed, chmod, chown, kubectl, bash, cron, "
+                     "crontab, systemd, ssh, scp, rsync, tar, gzip, regex, "
+                     "vim, PL/SQL, SQL, SELECT, JOIN, GROUP BY, ORDER BY, "
+                     "subquery, index, schema, primary key, foreign key, "
+                     "stored procedure, trigger, cursor, shell script, "
+                     "Python, Linux, Unix, Java, JavaScript, TypeScript, "
+                     "Node.js, React, Angular, Vue, C, C++, C#, .NET, Go, "
+                     "golang, Rust, Ruby, Rails, PHP, Laravel, Swift, Kotlin, "
+                     "Docker, Kubernetes, Git, GitHub, API, REST, JSON, YAML, "
+                     "async, await, lambda, pointer, closure, recursion, "
+                     "polymorphism, inheritance, interface, dependency "
+                     "injection, garbage collection, big O, hash map, "
+                     "linked list, binary tree, HTTP, TCP, compiler, "
+                     "runtime, framework",
+    "context_turns": 1,           # previous Q&A pairs sent for follow-ups
+    "history_max": 20,            # answers kept in the phone History list
+}
+
+
+def load_config():
+    path = os.path.join(BASE_DIR, "config.json")
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                user = json.load(f)
+            for k in DEFAULT_CONFIG:
+                if k in user:
+                    cfg[k] = user[k]
+            log.info("loaded config.json")
+        except Exception:  # noqa: BLE001
+            log.exception("bad config.json; using defaults")
+    else:
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(DEFAULT_CONFIG, f, indent=2)
+            log.info("created default config.json")
+        except Exception:  # noqa: BLE001
+            log.exception("could not write config.json")
+    return cfg
+
+
+CFG = load_config()
+
+# Environment variables still override config.json if set.
+WHISPER_MODEL_SIZE = os.environ.get("VA_WHISPER_MODEL", CFG["whisper_model"])
+OLLAMA_URL = os.environ.get("VA_OLLAMA_URL", CFG["ollama_url"])
+OLLAMA_MODEL = os.environ.get("VA_OLLAMA_MODEL", CFG["ollama_model"])
+
+SYSTEM_PROMPT = (
+    "You are a concise expert technical assistant. Lead with the answer - "
+    "no preamble, never restate the question. Use plain text only (no "
+    "markdown symbols like ** or ##); put commands, code or SQL on their "
+    "own lines. If a 'Topic context' line is present, answer strictly "
+    "within that topic. Questions marked as coming from speech recognition "
+    "may be slightly garbled or cut off: silently infer the most likely "
+    "intended question and answer it; only if it is truly unintelligible, "
+    "say briefly what you did understand and what is missing. Questions "
+    "marked as typed are exact - answer them as written."
+)
+
+TOPICS = CFG.get("topics", {"General": ""})
+TOPIC_NAMES = list(TOPICS.keys())
+DEFAULT_TOPIC = CFG.get("default_topic") or TOPIC_NAMES[0]
+if DEFAULT_TOPIC not in TOPICS:
+    DEFAULT_TOPIC = TOPIC_NAMES[0]
+
+ANSWER_MODES = CFG.get("answer_modes", {"General": ""})
+ANSWER_MODE_NAMES = list(ANSWER_MODES.keys())
+DEFAULT_ANSWER_MODE = CFG.get("default_answer_mode") or ANSWER_MODE_NAMES[0]
+if DEFAULT_ANSWER_MODE not in ANSWER_MODES:
+    DEFAULT_ANSWER_MODE = ANSWER_MODE_NAMES[0]
+
+ENGINE_NAMES = ["offline", "online"]
+DEFAULT_ENGINE = CFG.get("engine", "offline")
+if DEFAULT_ENGINE not in ENGINE_NAMES:
+    DEFAULT_ENGINE = "offline"
+ONLINE_API_URL = os.environ.get("VA_ONLINE_URL", CFG.get("online_api_url", ""))
+ONLINE_API_KEY = os.environ.get("VA_ONLINE_KEY", CFG.get("online_api_key", ""))
+ONLINE_MODEL = os.environ.get("VA_ONLINE_MODEL", CFG.get("online_model", ""))
+
+LIVE_THRESHOLD = int(CFG.get("live_threshold", 500))
+LIVE_SILENCE_MS = int(CFG.get("live_silence_ms", 1000))
+LIVE_MIN_MS = int(CFG.get("live_min_ms", 500))
+LIVE_MAX_MS = int(CFG.get("live_max_ms", 7000))
+
+OLLAMA_KEEP_ALIVE = str(CFG.get("ollama_keep_alive", "30m"))
+MAX_ANSWER_TOKENS = int(CFG.get("max_answer_tokens", 0) or 0)
+LLM_TEMPERATURE = float(CFG.get("llm_temperature", 0.3))
+WHISPER_LANGUAGE = (CFG.get("whisper_language") or "").strip() or None
+WHISPER_VOCAB = (CFG.get("whisper_vocab") or "").strip() or None
+CONTEXT_TURNS = max(0, int(CFG.get("context_turns", 1)))
+HISTORY_MAX = max(0, int(CFG.get("history_max", 20)))
+
+VOICE_KEY = os.environ.get("VA_VOICE_KEY", CFG["voice_key"])
+TEXT_KEY = os.environ.get("VA_TEXT_KEY", CFG["text_key"])
+HOLD_SECONDS = float(os.environ.get("VA_HOLD_SECONDS", CFG["hold_seconds"]))
+ENTERS_TO_SEND = max(1, int(CFG["enters_to_send"]))
+
+HOTKEY_TOGGLE = os.environ.get("VA_HOTKEY", CFG["hotkey_toggle"])
+HOTKEY_QUIT = os.environ.get("VA_HOTKEY_QUIT", CFG["hotkey_quit"])
+WEB_PORT = int(os.environ.get("VA_WEB_PORT", CFG["web_port"]))
+
+# --------------------------------------------------------------------------- #
+
+
+def find_loopback_device(pa):
+    """Return the loopback device for the current default output."""
+    wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+    default_out = pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
+    for info in pa.get_loopback_device_info_generator():
+        if default_out["name"] in info["name"]:
+            return info
+    for info in pa.get_loopback_device_info_generator():
+        return info
+    raise RuntimeError("No WASAPI loopback device found.")
+
+
+def downmix_for_whisper(raw, channels, rate):
+    """Convert interleaved int16 audio to mono 16 kHz.
+
+    Whisper works on mono 16 kHz internally; doing the conversion here (cheap
+    numpy ops) is much faster than handing it stereo 48 kHz to resample.
+    """
+    if np is None:
+        return raw, channels, rate
+    arr = np.frombuffer(raw, dtype=np.int16)
+    if not arr.size:
+        return raw, channels, rate
+    if channels > 1:
+        n = (arr.size // channels) * channels
+        arr = arr[:n].reshape(-1, channels).mean(axis=1)
+    arr = arr.astype(np.float32)
+    if rate != 16000:
+        dur = arr.size / max(rate, 1)
+        n_out = max(int(dur * 16000), 1)
+        x_old = np.linspace(0.0, dur, num=arr.size, endpoint=False)
+        x_new = np.linspace(0.0, dur, num=n_out, endpoint=False)
+        arr = np.interp(x_new, x_old, arr)
+    arr = np.clip(arr, -32768, 32767).astype(np.int16)
+    return arr.tobytes(), 1, 16000
+
+
+class AudioRecorder:
+    """Records Windows system audio via the default WASAPI loopback device."""
+
+    def __init__(self):
+        self._pa = pyaudio.PyAudio()
+        self._frames = []
+        self._stream = None
+        self._recording = False
+        self.last_peak = None
+        self.last_secs = 0
+        self._device = self._get_loopback_device()
+
+    def _get_loopback_device(self):
+        try:
+            wasapi = self._pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+        except OSError:
+            raise RuntimeError("WASAPI is not available on this system.")
+        default_out = self._pa.get_device_info_by_index(
+            wasapi["defaultOutputDevice"]
+        )
+        for info in self._pa.get_loopback_device_info_generator():
+            if default_out["name"] in info["name"]:
+                return info
+        for info in self._pa.get_loopback_device_info_generator():
+            return info
+        raise RuntimeError("No WASAPI loopback device found.")
+
+    @property
+    def device_name(self):
+        return self._device["name"]
+
+    def start(self):
+        if self._recording:
+            return
+        # Re-select current default output so switching devices needs no restart.
+        try:
+            self._device = self._get_loopback_device()
+            log.info("capturing from: %s", self._device["name"])
+        except Exception:  # noqa: BLE001
+            log.exception("could not re-select loopback device")
+        self._frames = []
+        self._recording = True
+        self._channels = int(self._device["maxInputChannels"])
+        self._rate = int(self._device["defaultSampleRate"])
+        self._stream = self._pa.open(
+            format=pyaudio.paInt16,
+            channels=self._channels,
+            rate=self._rate,
+            frames_per_buffer=1024,
+            input=True,
+            input_device_index=self._device["index"],
+            stream_callback=self._callback,
+        )
+        self._stream.start_stream()
+
+    def _callback(self, in_data, frame_count, time_info, status):
+        if self._recording:
+            self._frames.append(in_data)
+        return (in_data, pyaudio.paContinue)
+
+    def stop(self):
+        if not self._recording:
+            return None
+        self._recording = False
+        if self._stream is not None:
+            self._stream.stop_stream()
+            self._stream.close()
+            self._stream = None
+        if not self._frames:
+            log.info("stop: 0 frames captured")
+            return None
+        raw = b"".join(self._frames)
+        ch, rate = self._channels, self._rate
+        try:
+            arr = np.frombuffer(raw, dtype=np.int16)
+            self.last_peak = int(np.abs(arr).max()) if arr.size else 0
+            self.last_secs = (arr.size / max(ch, 1)) / max(rate, 1)
+            log.info("captured %.1fs, peak %d/32767", self.last_secs,
+                     self.last_peak)
+        except Exception:  # noqa: BLE001
+            self.last_peak = None
+        raw, ch, rate = downmix_for_whisper(raw, ch, rate)
+        path = os.path.join(
+            tempfile.gettempdir(), f"voice_answer_{int(time.time())}.wav"
+        )
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(ch)
+            wf.setsampwidth(self._pa.get_sample_size(pyaudio.paInt16))
+            wf.setframerate(rate)
+            wf.writeframes(raw)
+        return path
+
+    def close(self):
+        if self._stream is not None:
+            self._stream.close()
+        self._pa.terminate()
+
+
+# Phrases Whisper commonly hallucinates on silence/noise/music. If the whole
+# transcript is just one of these, treat it as empty rather than asking the
+# LLM about it.
+_JUNK_TRANSCRIPTS = {
+    "you", "bye", "so", "the", "thank you", "thanks for watching",
+    "thank you for watching", "thanks for listening", "please subscribe",
+    "subscribe", "like and subscribe", "see you next time",
+    "see you in the next video",
+}
+
+
+def clean_transcript(text):
+    """Normalize whitespace; drop transcripts that are pure Whisper noise."""
+    text = " ".join(text.split())
+    if text.lower().strip(" .!?,") in _JUNK_TRANSCRIPTS:
+        return ""
+    return text
+
+
+def merge_segments(segments):
+    """Join Whisper segments, dropping likely-hallucinated ones and
+    collapsing the repetition loops Whisper falls into on noisy audio."""
+    parts = []
+    prev = ""
+    for seg in segments:
+        t = (getattr(seg, "text", "") or "").strip()
+        if not t:
+            continue
+        # High no-speech probability + low confidence = invented from noise.
+        if (getattr(seg, "no_speech_prob", 0.0) > 0.6
+                and getattr(seg, "avg_logprob", 0.0) < -1.0):
+            continue
+        if t.lower() == prev.lower():  # repetition loop
+            continue
+        parts.append(t)
+        prev = t
+    return clean_transcript(" ".join(parts))
+
+
+class Transcriber:
+    def __init__(self, model_size=WHISPER_MODEL_SIZE):
+        self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
+
+    def transcribe(self, wav_path):
+        segments, info = self.model.transcribe(
+            wav_path, vad_filter=False, beam_size=1,
+            language=WHISPER_LANGUAGE,       # skip language detection
+            initial_prompt=WHISPER_VOCAB,    # vocabulary hint for tech terms
+        )
+        text = merge_segments(segments)
+        log.info("whisper lang=%s -> %d chars",
+                 getattr(info, "language", "?"), len(text))
+        return text
+
+
+def ask_llm(text, style="", engine="offline", history=None, on_delta=None):
+    """Ask the LLM. Streams: on_delta(partial_text) is called as tokens
+    arrive so the UI can show the answer while it's being generated.
+    `history` is a list of (question, answer) pairs for follow-up context."""
+    system = SYSTEM_PROMPT + ((" " + style) if style else "")
+    messages = [{"role": "system", "content": system}]
+    for q, a in (history or []):
+        messages.append({"role": "user", "content": q})
+        messages.append({"role": "assistant", "content": a})
+    messages.append({"role": "user", "content": text})
+    if engine == "online":
+        return _ask_online(messages, on_delta)
+    return _ask_ollama(messages, on_delta)
+
+
+def _ask_ollama(messages, on_delta=None):
+    payload = {"model": OLLAMA_MODEL, "stream": True, "messages": messages,
+               "keep_alive": OLLAMA_KEEP_ALIVE,
+               "options": {"temperature": LLM_TEMPERATURE}}
+    if MAX_ANSWER_TOKENS > 0:
+        payload["options"]["num_predict"] = MAX_ANSWER_TOKENS
+    resp = requests.post(OLLAMA_URL, json=payload, timeout=300, stream=True)
+    resp.raise_for_status()
+    parts = []
+    for line in resp.iter_lines():
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        piece = data.get("message", {}).get("content", "")
+        if piece:
+            parts.append(piece)
+            if on_delta:
+                on_delta("".join(parts))
+        if data.get("done"):
+            break
+    return "".join(parts).strip()
+
+
+def _ask_online(messages, on_delta=None):
+    if not ONLINE_API_KEY:
+        return ("No online API key set. Add your key to config.json "
+                "(\"online_api_key\") and restart.")
+    headers = {"Authorization": f"Bearer {ONLINE_API_KEY}",
+               "Content-Type": "application/json"}
+    payload = {"model": ONLINE_MODEL, "stream": True, "messages": messages,
+               "temperature": LLM_TEMPERATURE}
+    if MAX_ANSWER_TOKENS > 0:
+        payload["max_tokens"] = MAX_ANSWER_TOKENS
+    resp = requests.post(ONLINE_API_URL, json=payload, headers=headers,
+                         timeout=120, stream=True)
+    if resp.status_code >= 400:
+        # Surface the API's real explanation (bad model, bad key, etc.)
+        body = resp.text[:500]
+        log.error("online API %s: %s", resp.status_code, body)
+        return (f"Online API error {resp.status_code} "
+                f"(model='{ONLINE_MODEL}'): {body[:300]}")
+    parts = []
+    raw_lines = []  # kept in case the endpoint ignores stream=True
+    for line in resp.iter_lines():
+        if not line:
+            continue
+        s = line.decode("utf-8", "replace") if isinstance(line, bytes) else line
+        if not s.startswith("data:"):
+            raw_lines.append(s)
+            continue
+        chunk = s[5:].strip()
+        if chunk == "[DONE]":
+            break
+        try:
+            delta = json.loads(chunk)["choices"][0].get("delta", {})
+        except (ValueError, KeyError, IndexError):
+            continue
+        piece = delta.get("content") or ""
+        if piece:
+            parts.append(piece)
+            if on_delta:
+                on_delta("".join(parts))
+    if parts:
+        return "".join(parts).strip()
+    try:  # non-streaming fallback: whole body was one JSON object
+        data = json.loads("".join(raw_lines))
+        return data["choices"][0]["message"]["content"].strip()
+    except Exception:  # noqa: BLE001
+        return f"Unexpected API response: {''.join(raw_lines)[:300]}"
+
+
+def warm_up_llm():
+    """Preload the Ollama model (with keep_alive) so the first answer
+    doesn't pay the model-load stall after startup or idle."""
+    try:
+        requests.post(OLLAMA_URL,
+                      json={"model": OLLAMA_MODEL, "messages": [],
+                            "keep_alive": OLLAMA_KEEP_ALIVE},
+                      timeout=180)
+        log.info("ollama warmed: %s (keep_alive=%s)", OLLAMA_MODEL,
+                 OLLAMA_KEEP_ALIVE)
+    except Exception:  # noqa: BLE001
+        log.info("ollama warm-up skipped (not reachable)")
+
+
+# ------------------------------ shared state ------------------------------- #
+
+class State:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.version = 0
+        self.mode = "idle"        # idle | voice | text
+        self.status = "idle"      # idle | recording | processing
+        self.topic = DEFAULT_TOPIC
+        self.answer_mode = DEFAULT_ANSWER_MODE
+        self.engine = DEFAULT_ENGINE
+        self.capture = ""
+        self.transcript = ""
+        self.answer = ""
+        self.history = []  # completed Q&A pairs shown on the phone
+
+    def update(self, **kwargs):
+        with self._lock:
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+            self.version += 1
+
+    def add_history(self, q, a):
+        if HISTORY_MAX <= 0 or not a:
+            return
+        with self._lock:
+            self.history.append({"q": q, "a": a})
+            del self.history[:-HISTORY_MAX]
+            self.version += 1
+
+    def clear_history(self):
+        with self._lock:
+            self.history = []
+            self.version += 1
+
+    def snapshot(self):
+        with self._lock:
+            return {
+                "version": self.version, "mode": self.mode,
+                "status": self.status, "topic": self.topic,
+                "topics": TOPIC_NAMES, "answer_mode": self.answer_mode,
+                "answer_modes": ANSWER_MODE_NAMES, "engine": self.engine,
+                "engines": ENGINE_NAMES, "capture": self.capture,
+                "transcript": self.transcript, "answer": self.answer,
+                "history": [dict(h) for h in self.history],
+            }
+
+
+STATE = State()
+
+
+def level_word(peak):
+    if peak is None:
+        return "unknown"
+    if peak < 500:
+        return "SILENT (no sound captured)"
+    if peak < 4000:
+        return "quiet"
+    return "good"
+
+
+# ------------------------------- controller -------------------------------- #
+
+class Controller:
+    def __init__(self):
+        self.recorder = None
+        self.transcriber = None
+        self.ready = False
+        self._lock = threading.Lock()
+        self.recording = False
+        self.busy = False
+        self.mode = "idle"
+        self.topic = DEFAULT_TOPIC
+        self.answer_mode = DEFAULT_ANSWER_MODE
+        self.engine = DEFAULT_ENGINE
+        self.context = []  # last (question, answer) pairs for follow-ups
+
+    def set_engine(self, name):
+        if name in ENGINE_NAMES:
+            self.engine = name
+            STATE.update(engine=name)
+            log.info("engine set: %s", name)
+            if name == "offline":
+                threading.Thread(target=warm_up_llm, daemon=True).start()
+
+    def recent_context(self):
+        return self.context[-CONTEXT_TURNS:] if CONTEXT_TURNS else []
+
+    def remember(self, q, a):
+        if CONTEXT_TURNS and a:
+            self.context.append((q, a))
+            del self.context[:-CONTEXT_TURNS]
+
+    def set_topic(self, name):
+        if name in TOPICS:
+            self.topic = name
+            STATE.update(topic=name)
+            log.info("topic set: %s", name)
+
+    def set_answer_mode(self, name):
+        if name in ANSWER_MODES:
+            self.answer_mode = name
+            STATE.update(answer_mode=name)
+            log.info("answer mode set: %s", name)
+
+    def style(self):
+        return ANSWER_MODES.get(self.answer_mode, "")
+
+    def compose(self, text, source="voice"):
+        """Build a clearly-labelled user message: topic context on its own
+        line, and the question tagged with how it was captured so the LLM
+        knows whether to expect recognition errors."""
+        ctx = TOPICS.get(self.topic, "")
+        label = ("Question (typed, exact)" if source == "text" else
+                 "Question (from speech recognition, may be imperfect)")
+        parts = []
+        if ctx:
+            parts.append(f"Topic context: {ctx}")
+        parts.append(f"{label}: {text}")
+        return "\n".join(parts)
+
+    # ---- voice ----
+    def toggle(self):
+        with self._lock:
+            if not self.ready or self.busy or self.mode in ("text", "live"):
+                return
+            if not self.recording:
+                self._start_voice()
+            else:
+                self._stop_voice()
+
+    def start_voice(self):
+        with self._lock:
+            if (not self.ready or self.busy or self.recording
+                    or self.mode in ("text", "live")):
+                return
+            self._start_voice()
+
+    def toggle_live(self):
+        if self.mode == "live":
+            LIVE.stop()
+        elif self.ready and self.mode == "idle" and not self.busy:
+            LIVE.start()
+
+    def stop_voice(self):
+        with self._lock:
+            if not self.recording:
+                return
+            self._stop_voice()
+
+    def _start_voice(self):
+        try:
+            self.recorder.start()
+        except Exception as e:  # noqa: BLE001
+            log.exception("start failed")
+            self.mode = "idle"
+            STATE.update(status="idle", mode="idle",
+                         answer=f"Could not record: {e}")
+            return
+        self.recording = True
+        self.mode = "voice"
+        STATE.update(status="recording", mode="voice")
+        log.info("voice recording started")
+
+    def _stop_voice(self):
+        self.recording = False
+        self.busy = True
+        self.mode = "idle"
+        STATE.update(status="processing", mode="idle")
+        log.info("voice stopped; processing")
+        threading.Thread(target=self._process_voice, daemon=True).start()
+
+    def _process_voice(self):
+        try:
+            wav = self.recorder.stop()
+            if not wav:
+                STATE.update(status="idle", capture="", transcript="",
+                             answer="No audio captured. Was anything playing?")
+                return
+            peak = getattr(self.recorder, "last_peak", None)
+            secs = getattr(self.recorder, "last_secs", 0) or 0
+            STATE.update(
+                capture=f"{secs:.1f}s audio  |  level: {level_word(peak)}",
+                transcript="(transcribing...)", answer="")
+            if peak is not None and peak < 500:
+                # Silent clip: don't waste time running Whisper on it.
+                try:
+                    os.remove(wav)
+                except OSError:
+                    pass
+                STATE.update(status="idle", transcript="",
+                             answer="Captured audio was silent. Sound is "
+                             "playing on a different device than the default "
+                             "output (Bluetooth earbuds often can't be "
+                             "captured). Set a wired/Realtek device as "
+                             "Default output, or use a virtual audio cable.")
+                return
+            transcript = self.transcriber.transcribe(wav)
+            try:
+                os.remove(wav)
+            except OSError:
+                pass
+            if not transcript:
+                STATE.update(status="idle", transcript="",
+                             answer="Couldn't transcribe any speech. Try a "
+                             "longer, clearer clip.")
+                return
+            self._answer(transcript, f"{secs:.1f}s voice  |  {level_word(peak)}")
+        except requests.exceptions.ConnectionError:
+            STATE.update(status="idle",
+                         answer="Could not reach Ollama. Is it running?")
+        except Exception as e:  # noqa: BLE001
+            log.exception("voice process failed")
+            STATE.update(status="idle", answer=f"Error: {e}")
+        finally:
+            self.busy = False
+
+    # ---- text ----
+    def answer_text(self, text):
+        with self._lock:
+            if self.busy:
+                return
+            self.busy = True
+        self.mode = "idle"
+        STATE.update(status="processing", mode="idle")
+        log.info("text input -> %d chars (topic=%s, mode=%s)", len(text),
+                 self.topic, self.answer_mode)
+        try:
+            self._answer(text, "keyboard text", source="text")
+        except requests.exceptions.ConnectionError:
+            STATE.update(status="idle",
+                         answer="Could not reach Ollama. Is it running?")
+        except Exception as e:  # noqa: BLE001
+            log.exception("text answer failed")
+            STATE.update(status="idle", answer=f"Error: {e}")
+        finally:
+            self.busy = False
+
+    # ---- shared ----
+    def _answer(self, text, capture_label, source="voice"):
+        # `composed` (with topic/source scaffolding) goes to the LLM only;
+        # the clean `text` is what the user sees and what history stores.
+        composed = self.compose(text, source)
+        STATE.update(capture=f"{capture_label}  |  {self.topic} / "
+                     f"{self.answer_mode} / {self.engine}",
+                     transcript=text, answer="Thinking...")
+        answer = ask_llm(composed, style=self.style(), engine=self.engine,
+                         history=self.recent_context(),
+                         on_delta=lambda t: STATE.update(answer=t))
+        self.remember(text, answer)
+        STATE.add_history(text, answer)
+        STATE.update(status="idle", transcript=text, answer=answer)
+        log.info("answered ok (topic=%s mode=%s engine=%s)", self.topic,
+                 self.answer_mode, self.engine)
+
+
+CONTROLLER = Controller()
+
+
+# ------------------------- live (continuous) mode -------------------------- #
+
+class LiveEngine:
+    """Continuously listens; on each silence gap, transcribes + auto-answers."""
+
+    def __init__(self):
+        self._pa = None
+        self._stream = None
+        self.active = False
+        self._speech = []
+        self._silence_ms = 0.0
+        self._utt_ms = 0.0
+        self._have_speech = False
+        self._channels = 2
+        self._rate = 48000
+        self._dev_name = ""
+        self._last_dev_check = 0.0
+        self._q = queue.Queue()
+
+    def _open(self):
+        """(Re)open the loopback stream on the current default output."""
+        self._pa = pyaudio.PyAudio()
+        dev = find_loopback_device(self._pa)
+        self._dev_name = dev["name"]
+        self._channels = int(dev["maxInputChannels"])
+        self._rate = int(dev["defaultSampleRate"])
+        self._stream = self._pa.open(
+            format=pyaudio.paInt16, channels=self._channels,
+            rate=self._rate, frames_per_buffer=1024, input=True,
+            input_device_index=dev["index"], stream_callback=self._cb)
+        self._stream.start_stream()
+        log.info("live capturing from: %s (%dch %dHz)", self._dev_name,
+                 self._channels, self._rate)
+
+    def _close_stream(self):
+        try:
+            if self._stream:
+                self._stream.stop_stream()
+                self._stream.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self._stream = None
+        try:
+            if self._pa:
+                self._pa.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+        self._pa = None
+
+    def start(self):
+        if self.active or np is None:
+            if np is None:
+                STATE.update(answer="Live mode needs numpy (pip install numpy).")
+            return
+        if not (CONTROLLER.ready and CONTROLLER.transcriber):
+            return
+        try:
+            self._speech = []
+            self._silence_ms = 0.0
+            self._utt_ms = 0.0
+            self._have_speech = False
+            self._last_dev_check = time.time()
+            self.active = True
+            self._open()
+        except Exception as e:  # noqa: BLE001
+            log.exception("live start failed")
+            self.active = False
+            self._close_stream()
+            STATE.update(mode="idle", status="idle",
+                         answer=f"Live mode could not start: {e}")
+            return
+        threading.Thread(target=self._run, daemon=True).start()
+        CONTROLLER.mode = "live"
+        STATE.update(mode="live", status="idle", transcript="", capture="live",
+                     answer="Live mode ON - listening continuously...")
+        log.info("live started (%dch %dHz)", self._channels, self._rate)
+
+    def _flush(self):
+        """Hand the current buffer to the worker if it's long enough."""
+        utter = b"".join(self._speech)
+        dur_ms = self._utt_ms
+        self._speech = []
+        self._silence_ms = 0.0
+        self._utt_ms = 0.0
+        self._have_speech = False
+        if dur_ms >= LIVE_MIN_MS and utter:
+            if self._q.qsize() >= 1:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    pass
+            self._q.put((utter, self._channels, self._rate))
+
+    def _cb(self, in_data, n, t, s):
+        if not self.active:
+            return (in_data, pyaudio.paComplete)
+        arr = np.frombuffer(in_data, dtype=np.int16)
+        peak = int(np.abs(arr).max()) if arr.size else 0
+        frame_ms = (arr.size / max(self._channels, 1)) / \
+            max(self._rate, 1) * 1000
+        if peak >= LIVE_THRESHOLD:
+            self._speech.append(in_data)
+            self._silence_ms = 0.0
+            self._have_speech = True
+            self._utt_ms += frame_ms
+        elif self._have_speech:
+            self._speech.append(in_data)
+            self._silence_ms += frame_ms
+            self._utt_ms += frame_ms
+        # End of utterance: a real pause, OR we've buffered enough continuous
+        # audio (so nonstop videos/calls still get answered periodically).
+        if self._have_speech and (self._silence_ms >= LIVE_SILENCE_MS
+                                  or self._utt_ms >= LIVE_MAX_MS):
+            self._flush()
+        return (in_data, pyaudio.paContinue)
+
+    def _run(self):
+        while self.active:
+            try:
+                utter, ch, rate = self._q.get(timeout=0.3)
+            except queue.Empty:
+                self._maybe_reconnect()
+                continue
+            try:
+                self._process(utter, ch, rate)
+            except Exception:  # noqa: BLE001
+                log.exception("live process error")
+
+    def _maybe_reconnect(self):
+        """Auto-recover when the output device changes or the stream stalls,
+        so live mode survives switching speakers/headsets."""
+        if not self.active or time.time() - self._last_dev_check < 5:
+            return
+        self._last_dev_check = time.time()
+        stalled = self._stream is None or not self._stream.is_active()
+        changed = False
+        if not stalled:
+            try:
+                pa = pyaudio.PyAudio()  # fresh instance sees device changes
+                try:
+                    changed = find_loopback_device(pa)["name"] != self._dev_name
+                finally:
+                    pa.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+        if not (stalled or changed):
+            return
+        log.info("live: %s; reconnecting",
+                 "stream stalled" if stalled else "output device changed")
+        self._close_stream()
+        self._speech = []
+        self._silence_ms = 0.0
+        self._utt_ms = 0.0
+        self._have_speech = False
+        try:
+            self._open()
+        except Exception:  # noqa: BLE001
+            log.exception("live reconnect failed; will retry")
+
+    def _process(self, raw, ch, rate):
+        raw, ch, rate = downmix_for_whisper(raw, ch, rate)
+        path = os.path.join(tempfile.gettempdir(),
+                            f"live_{int(time.time()*1000)}.wav")
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(ch)
+            wf.setsampwidth(2)
+            wf.setframerate(rate)
+            wf.writeframes(raw)
+        STATE.update(status="processing")
+        text = CONTROLLER.transcriber.transcribe(path)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        if not text:
+            STATE.update(status="idle")
+            return
+        composed = CONTROLLER.compose(text)
+        STATE.update(status="processing", transcript=text,
+                     answer="Thinking...",
+                     capture=f"live  |  {CONTROLLER.topic} / "
+                     f"{CONTROLLER.answer_mode} / {CONTROLLER.engine}")
+        ok = False
+        try:
+            answer = ask_llm(composed, style=CONTROLLER.style(),
+                             engine=CONTROLLER.engine,
+                             history=CONTROLLER.recent_context(),
+                             on_delta=lambda t: STATE.update(answer=t))
+            ok = True
+        except requests.exceptions.ConnectionError:
+            answer = "Could not reach the model."
+        except Exception as e:  # noqa: BLE001
+            answer = f"Error: {e}"
+        if ok:
+            CONTROLLER.remember(text, answer)
+            STATE.add_history(text, answer)
+        STATE.update(status="idle", transcript=text, answer=answer)
+        log.info("live answered (%d chars)", len(text))
+
+    def stop(self):
+        if not self.active:
+            return
+        self.active = False
+        self._close_stream()
+        if CONTROLLER.mode == "live":
+            CONTROLLER.mode = "idle"
+        STATE.update(mode="idle", status="idle", answer="Live mode OFF.")
+        log.info("live stopped")
+
+
+LIVE = LiveEngine()
+
+
+# ------------------------ keyboard: hold + text capture -------------------- #
+
+class KeyControl:
+    """Right-Ctrl hold = voice; Caps-Lock hold = text-capture mode."""
+
+    def __init__(self):
+        self.kb = None
+        self._voice_down = False
+        self._voice_timer = None
+        self._text_down = False
+        self._text_timer = None
+        self._text_hook = None
+        self._buffer = []
+        self._enter_count = 0
+
+    def install(self):
+        try:
+            import keyboard
+        except ImportError:
+            log.error("keyboard package missing; hold-keys disabled")
+            return
+        self.kb = keyboard
+        keyboard.on_press_key(VOICE_KEY, self._voice_press)
+        keyboard.on_release_key(VOICE_KEY, self._voice_release)
+        keyboard.on_press_key(TEXT_KEY, self._text_press)
+        keyboard.on_release_key(TEXT_KEY, self._text_release)
+        log.info("hold keys ready: voice=%s text=%s (%.1fs)",
+                 VOICE_KEY, TEXT_KEY, HOLD_SECONDS)
+
+    # ---- voice hold ----
+    def _voice_press(self, e):
+        if self._voice_down or CONTROLLER.mode != "idle":
+            return
+        self._voice_down = True
+        self._voice_timer = threading.Timer(HOLD_SECONDS, self._voice_fired)
+        self._voice_timer.daemon = True
+        self._voice_timer.start()
+
+    def _voice_fired(self):
+        if self._voice_down and CONTROLLER.mode == "idle":
+            CONTROLLER.start_voice()
+
+    def _voice_release(self, e):
+        self._voice_down = False
+        if self._voice_timer:
+            self._voice_timer.cancel()
+        if CONTROLLER.recording:
+            CONTROLLER.stop_voice()
+
+    # ---- text hold ----
+    def _text_press(self, e):
+        if self._text_down or CONTROLLER.mode != "idle":
+            return
+        self._text_down = True
+        self._text_timer = threading.Timer(HOLD_SECONDS, self._text_fired)
+        self._text_timer.daemon = True
+        self._text_timer.start()
+
+    def _text_fired(self):
+        if self._text_down and CONTROLLER.mode == "idle" and not CONTROLLER.busy:
+            self._enter_text_mode()
+
+    def _text_release(self, e):
+        self._text_down = False
+        if self._text_timer:
+            self._text_timer.cancel()
+
+    # Public entry points for the on-screen buttons.
+    def start_text_mode(self):
+        if CONTROLLER.ready and CONTROLLER.mode == "idle" and not CONTROLLER.busy:
+            self._enter_text_mode()
+
+    def stop_text_mode(self, send=True):
+        if CONTROLLER.mode == "text":
+            self._finish_text(send=send)
+
+    def _enter_text_mode(self):
+        CONTROLLER.mode = "text"
+        self._buffer = []
+        self._enter_count = 0
+        STATE.update(mode="text", status="idle", capture="keyboard input",
+                     transcript="", answer=f"Type your question, then press "
+                     f"Enter x{ENTERS_TO_SEND} to send.  (Esc cancels)")
+        log.info("entered TEXT mode")
+        try:
+            self._text_hook = self.kb.hook(self._on_key, suppress=True)
+        except Exception:  # noqa: BLE001
+            log.exception("could not hook keyboard for text capture")
+            self._text_hook = self.kb.hook(self._on_key)  # fallback: no block
+
+    def _on_key(self, e):
+        if e.event_type != "down":
+            return
+        name = e.name or ""
+        if name == "enter":
+            self._enter_count += 1
+            if self._enter_count >= ENTERS_TO_SEND:
+                self._finish_text(send=True)
+            return
+        self._enter_count = 0
+        if name == "esc":
+            self._finish_text(send=False)
+            return
+        if name == "space":
+            self._buffer.append(" ")
+        elif name == "backspace":
+            if self._buffer:
+                self._buffer.pop()
+        elif name == "tab":
+            self._buffer.append("\t")
+        elif len(name) == 1:
+            self._buffer.append(name)
+        STATE.update(transcript="".join(self._buffer))
+
+    def _finish_text(self, send):
+        if self._text_hook is not None:
+            try:
+                self.kb.unhook(self._text_hook)
+            except Exception:  # noqa: BLE001
+                pass
+            self._text_hook = None
+        text = "".join(self._buffer).strip()
+        CONTROLLER.mode = "idle"
+        if send and text:
+            log.info("TEXT mode send")
+            threading.Thread(target=CONTROLLER.answer_text, args=(text,),
+                             daemon=True).start()
+        else:
+            STATE.update(mode="idle", status="idle",
+                         answer="Text input cancelled." if not send
+                         else "No text captured.")
+
+    def cleanup(self):
+        if self._text_hook is not None and self.kb is not None:
+            try:
+                self.kb.unhook(self._text_hook)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+KEYS = KeyControl()
+
+
+# ------------------------------ web (phone) -------------------------------- #
+
+PHONE_HTML = """<!doctype html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice Answer</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font-family:-apple-system,Segoe UI,Roboto,sans-serif;
+         background:#0f1115; color:#e8eaed; }
+  header { padding:8px 14px; background:#171a21; position:sticky; top:0;
+           display:flex; align-items:center; gap:10px; }
+  .title { font-weight:700; font-size:14px; }
+  .badge { margin-left:auto; font-size:12px; padding:3px 10px;
+           border-radius:999px; background:#2ecc71; color:#062; }
+  .badge.voice { background:#e74c3c; color:#fff; }
+  .badge.text { background:#3b82f6; color:#fff; }
+  .badge.processing { background:#b8860b; color:#fff; }
+  /* compact controls */
+  .controls { display:flex; gap:8px; padding:8px 14px 4px; }
+  select { flex:1; min-width:0; padding:7px 8px; background:#171a21;
+           color:#cfd3da; border:1px solid #262b36; border-radius:8px;
+           font-size:13px; }
+  #livebtn { flex:1; padding:7px 8px; border:0; border-radius:8px;
+             font-size:13px; font-weight:600; color:#fff; background:#3b82f6; }
+  #livebtn.on { background:#e74c3c; }
+  details.inputbox { margin:2px 14px 6px; font-size:12px; color:#7f858f; }
+  details.inputbox summary { cursor:pointer; padding:4px 0; list-style:none; }
+  details.inputbox summary::-webkit-details-marker { display:none; }
+  #capture { color:#6b7280; }
+  .qline { margin:3px 15px 2px; font-size:11px; line-height:1.35;
+           color:#8a8f98; white-space:pre-wrap; word-wrap:break-word; }
+  /* the star: answer */
+  .alabel { padding:6px 16px 0; font-size:12px; letter-spacing:.08em;
+            text-transform:uppercase; color:#8a8f98;
+            display:flex; align-items:center; gap:10px; }
+  .alabel .act { margin-left:auto; text-transform:none; letter-spacing:0;
+                 font-size:12px; color:#3b82f6; background:none; border:0;
+                 padding:2px 4px; cursor:pointer; }
+  #answer { margin:6px 12px 28px; background:#171a21; border:1px solid #2b3342;
+            border-radius:14px; padding:18px 16px; font-size:22px;
+            line-height:1.55; white-space:pre-wrap; word-wrap:break-word; }
+  .hitem { margin:0 12px 10px; background:#12151b; border:1px solid #232a36;
+           border-radius:10px; padding:10px 12px; }
+  .hq { font-size:12px; color:#8a8f98; white-space:pre-wrap;
+        word-wrap:break-word; margin-bottom:6px; }
+  .ha { font-size:15px; line-height:1.45; white-space:pre-wrap;
+        word-wrap:break-word; }
+</style></head>
+<body>
+<header>
+  <span class="title">Voice Answer</span>
+  <span id="badge" class="badge">idle</span>
+</header>
+<div class="controls">
+  <select id="topic" onchange="setTopic()"></select>
+  <select id="amode" onchange="setMode()"></select>
+</div>
+<div class="controls">
+  <select id="engine" onchange="setEngine()"></select>
+  <button id="livebtn" onclick="toggleLive()">Live: OFF</button>
+</div>
+<div id="transcript" class="qline">-</div>
+<details class="inputbox">
+  <summary>Show capture details</summary>
+  <div id="capture">Nothing yet.</div>
+</details>
+<div class="alabel">Answer
+  <button class="act" onclick="copyAnswer()">Copy</button>
+</div>
+<div id="answer">Waiting... use Right Ctrl (talk) or the keyboard on the PC.</div>
+<div class="alabel" id="hlabel" style="display:none">History
+  <button class="act" onclick="clearHistory()">Clear</button>
+</div>
+<div id="history"></div>
+<script>
+let last = -1;
+let topicsBuilt = false;
+let modesBuilt = false;
+let enginesBuilt = false;
+function labelFor(s){
+  if (s.mode === 'live')
+    return [s.status === 'processing' ? 'LIVE - answering' : 'LIVE - listening',
+            'voice'];
+  if (s.mode === 'voice') return ['VOICE - recording','voice'];
+  if (s.mode === 'text')  return ['TEXT - typing','text'];
+  if (s.status === 'processing') return ['processing','processing'];
+  return ['idle',''];
+}
+function syncTopics(s){
+  const sel = document.getElementById('topic');
+  if (!topicsBuilt && s.topics && s.topics.length){
+    sel.innerHTML = '';
+    s.topics.forEach(t => {
+      const o = document.createElement('option');
+      o.value = t; o.textContent = t; sel.appendChild(o);
+    });
+    topicsBuilt = true;
+  }
+  if (document.activeElement !== sel && s.topic) sel.value = s.topic;
+}
+async function setTopic(){
+  const sel = document.getElementById('topic');
+  try{ await fetch('/topic?name=' + encodeURIComponent(sel.value),
+                   {method:'POST'}); }catch(e){}
+}
+function syncModes(s){
+  const sel = document.getElementById('amode');
+  if (!modesBuilt && s.answer_modes && s.answer_modes.length){
+    sel.innerHTML = '';
+    s.answer_modes.forEach(t => {
+      const o = document.createElement('option');
+      o.value = t; o.textContent = t; sel.appendChild(o);
+    });
+    modesBuilt = true;
+  }
+  if (document.activeElement !== sel && s.answer_mode) sel.value = s.answer_mode;
+}
+async function setMode(){
+  const sel = document.getElementById('amode');
+  try{ await fetch('/mode?name=' + encodeURIComponent(sel.value),
+                   {method:'POST'}); }catch(e){}
+}
+function syncEngine(s){
+  const sel = document.getElementById('engine');
+  if (!enginesBuilt && s.engines && s.engines.length){
+    sel.innerHTML = '';
+    s.engines.forEach(t => {
+      const o = document.createElement('option');
+      o.value = t; o.textContent = (t === 'offline') ? 'Offline (local)'
+                                                     : 'Online (Grok)';
+      sel.appendChild(o);
+    });
+    enginesBuilt = true;
+  }
+  if (document.activeElement !== sel && s.engine) sel.value = s.engine;
+  const lb = document.getElementById('livebtn');
+  const on = (s.mode === 'live');
+  lb.textContent = on ? 'Live: ON' : 'Live: OFF';
+  lb.className = on ? 'on' : '';
+}
+async function setEngine(){
+  const sel = document.getElementById('engine');
+  try{ await fetch('/engine?name=' + encodeURIComponent(sel.value),
+                   {method:'POST'}); }catch(e){}
+}
+async function toggleLive(){
+  try{ await fetch('/live', {method:'POST'}); }catch(e){}
+  poll();
+}
+async function copyAnswer(){
+  const t = document.getElementById('answer').textContent || '';
+  try{ await navigator.clipboard.writeText(t); }
+  catch(e){
+    // Fallback for non-HTTPS/older mobile browsers where clipboard API is off.
+    const ta = document.createElement('textarea');
+    ta.value = t; document.body.appendChild(ta); ta.select();
+    try{ document.execCommand('copy'); }catch(_){}
+    document.body.removeChild(ta);
+  }
+}
+async function clearHistory(){
+  try{ await fetch('/clear', {method:'POST'}); }catch(e){}
+  poll();
+}
+function renderHistory(h){
+  const box = document.getElementById('history');
+  box.innerHTML = '';
+  for (let i = h.length - 1; i >= 0; i--){
+    const d = document.createElement('div'); d.className = 'hitem';
+    const q = document.createElement('div'); q.className = 'hq';
+    q.textContent = h[i].q;
+    const a = document.createElement('div'); a.className = 'ha';
+    a.textContent = h[i].a;
+    d.appendChild(q); d.appendChild(a); box.appendChild(d);
+  }
+  document.getElementById('hlabel').style.display = h.length ? '' : 'none';
+}
+async function poll(){
+  try{
+    const r = await fetch('/state',{cache:'no-store'});
+    const s = await r.json();
+    const [txt,cls] = labelFor(s);
+    const b = document.getElementById('badge');
+    b.textContent = txt; b.className = 'badge ' + cls;
+    syncTopics(s);
+    syncModes(s);
+    syncEngine(s);
+    if (s.version !== last){
+      last = s.version;
+      document.getElementById('capture').textContent = s.capture || 'Nothing yet.';
+      document.getElementById('transcript').textContent = s.transcript || '-';
+      document.getElementById('answer').textContent = s.answer || 'Waiting...';
+      renderHistory(s.history || []);
+    }
+  }catch(e){}
+}
+setInterval(poll, 400);
+poll();
+</script>
+</body></html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, body, ctype):
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.startswith("/state"):
+            self._send(200, json.dumps(STATE.snapshot()), "application/json")
+        elif self.path == "/" or self.path.startswith("/index"):
+            self._send(200, PHONE_HTML, "text/html; charset=utf-8")
+        else:
+            self._send(404, "not found", "text/plain")
+
+    def do_POST(self):
+        q = parse_qs(urlparse(self.path).query)
+        name = (q.get("name") or [""])[0]
+        if self.path.startswith("/topic"):
+            CONTROLLER.set_topic(name)
+            self._send(200, json.dumps({"ok": True, "topic": CONTROLLER.topic}),
+                       "application/json")
+        elif self.path.startswith("/mode"):
+            CONTROLLER.set_answer_mode(name)
+            self._send(200, json.dumps({"ok": True,
+                       "answer_mode": CONTROLLER.answer_mode}),
+                       "application/json")
+        elif self.path.startswith("/engine"):
+            CONTROLLER.set_engine(name)
+            self._send(200, json.dumps({"ok": True,
+                       "engine": CONTROLLER.engine}), "application/json")
+        elif self.path.startswith("/live"):
+            CONTROLLER.toggle_live()
+            self._send(200, json.dumps({"ok": True, "mode": CONTROLLER.mode}),
+                       "application/json")
+        elif self.path.startswith("/clear"):
+            STATE.clear_history()
+            CONTROLLER.context = []
+            self._send(200, json.dumps({"ok": True}), "application/json")
+        else:
+            self._send(404, "not found", "text/plain")
+
+
+def get_lan_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+    except OSError:
+        ip = "127.0.0.1"
+    finally:
+        s.close()
+    return ip
+
+
+def start_web_server():
+    # Try the configured port, then a few above it, so a busy port (e.g. the
+    # app already running, or a leftover process) doesn't crash startup.
+    server = None
+    port = WEB_PORT
+    for candidate in range(WEB_PORT, WEB_PORT + 11):
+        try:
+            server = ThreadingHTTPServer(("0.0.0.0", candidate), Handler)
+            port = candidate
+            break
+        except OSError:
+            log.warning("web port %d busy; trying next", candidate)
+    if server is None:
+        msg = (f"Could not bind a web port near {WEB_PORT}. Is the app already "
+               f"running? Close the other copy and restart.")
+        log.error(msg)
+        STATE.update(answer=msg)
+        raise RuntimeError(msg)
+    if port != WEB_PORT:
+        log.info("using fallback web port %d (configured %d was busy)",
+                 port, WEB_PORT)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://{get_lan_ip()}:{port}"
+    with open(os.path.join(BASE_DIR, "PHONE_URL.txt"), "w") as f:
+        f.write("Open on your phone (same Wi-Fi):\n\n    " + url + "\n\n"
+                "Voice: hold Right Ctrl 2s, release to send.\n"
+                "Text : hold Caps Lock 2s, type, Enter twice to send.\n")
+    log.info("phone URL: %s", url)
+    return url
+
+
+# ------------------------------ PC mini window ----------------------------- #
+
+class ControlWindow:
+    def __init__(self, phone_url):
+        self.root = tk.Tk()
+        self.root.title("Voice Answer")
+        self.root.geometry("310x400")
+        self.root.attributes("-topmost", True)
+        self.root.resizable(False, False)
+
+        self.mode_label = tk.Label(self.root, text="starting...",
+                                   font=("Segoe UI", 15, "bold"))
+        self.mode_label.pack(pady=(10, 2))
+
+        topic_row = tk.Frame(self.root)
+        topic_row.pack(pady=(0, 2))
+        tk.Label(topic_row, text="Topic:", font=("Segoe UI", 9)).pack(
+            side="left", padx=(0, 4))
+        self.topic_var = tk.StringVar(value=CONTROLLER.topic)
+        tk.OptionMenu(topic_row, self.topic_var, *TOPIC_NAMES,
+                      command=CONTROLLER.set_topic).pack(side="left")
+
+        mode_row = tk.Frame(self.root)
+        mode_row.pack(pady=(0, 2))
+        tk.Label(mode_row, text="Mode:", font=("Segoe UI", 9)).pack(
+            side="left", padx=(0, 4))
+        self.amode_var = tk.StringVar(value=CONTROLLER.answer_mode)
+        tk.OptionMenu(mode_row, self.amode_var, *ANSWER_MODE_NAMES,
+                      command=CONTROLLER.set_answer_mode).pack(side="left")
+
+        engine_row = tk.Frame(self.root)
+        engine_row.pack(pady=(0, 2))
+        tk.Label(engine_row, text="Engine:", font=("Segoe UI", 9)).pack(
+            side="left", padx=(0, 4))
+        self.engine_var = tk.StringVar(value=CONTROLLER.engine)
+        tk.OptionMenu(engine_row, self.engine_var, *ENGINE_NAMES,
+                      command=CONTROLLER.set_engine).pack(side="left")
+
+        self.button = tk.Button(self.root, text="Loading model...", width=22,
+                                height=1, state="disabled",
+                                command=CONTROLLER.toggle)
+        self.button.pack(pady=(4, 2))
+
+        self.kb_button = tk.Button(self.root, text="Start Keyboard", width=22,
+                                   height=1, state="disabled",
+                                   command=self._kb_clicked)
+        self.kb_button.pack(pady=(0, 2))
+
+        self.live_button = tk.Button(self.root, text="Start Live", width=22,
+                                     height=1, state="disabled",
+                                     command=CONTROLLER.toggle_live)
+        self.live_button.pack(pady=(0, 2))
+
+        self.status = tk.Label(self.root, text="", fg="gray",
+                               font=("Segoe UI", 9))
+        self.status.pack()
+
+        short = phone_url.replace("http://", "")
+        tk.Label(self.root,
+                 text="Right Ctrl = talk   |   Caps Lock = type",
+                 fg="#6b7280", font=("Segoe UI", 8)).pack(pady=(8, 0))
+        tk.Label(self.root, text=f"Answer on phone: {short}",
+                 fg="#6b7280", font=("Segoe UI", 8)).pack()
+
+        self.root.after(200, self._refresh)
+
+    def enable(self):
+        CONTROLLER.ready = True
+
+    def _kb_clicked(self):
+        if CONTROLLER.mode == "text":
+            KEYS.stop_text_mode(send=True)
+        else:
+            KEYS.start_text_mode()
+
+    def _refresh(self):
+        snap = STATE.snapshot()
+        mode, status = snap["mode"], snap["status"]
+        # Keep the PC dropdowns in sync if changed on the phone.
+        if self.topic_var.get() != snap["topic"]:
+            self.topic_var.set(snap["topic"])
+        if self.amode_var.get() != snap["answer_mode"]:
+            self.amode_var.set(snap["answer_mode"])
+        if self.engine_var.get() != snap["engine"]:
+            self.engine_var.set(snap["engine"])
+        # Live button reflects live state everywhere.
+        if mode == "live":
+            self.live_button.config(text="Stop Live", bg="#e74c3c", fg="white",
+                                    state="normal")
+        else:
+            self.live_button.config(text="Start Live", bg="SystemButtonFace",
+                                    fg="black",
+                                    state="normal" if CONTROLLER.ready
+                                    and mode == "idle" else "disabled")
+        if not CONTROLLER.ready:
+            self.mode_label.config(text="LOADING", fg="gray")
+            self.button.config(text="Loading model...", state="disabled")
+            self.kb_button.config(text="Start Keyboard", state="disabled")
+            self.status.config(text="loading speech model...")
+        elif mode == "live":
+            lbl = "LIVE - answering" if status == "processing" \
+                else "LIVE - listening"
+            self.mode_label.config(text=lbl, fg="#e74c3c")
+            self.button.config(text="(live mode)", state="disabled",
+                               bg="SystemButtonFace", fg="black")
+            self.kb_button.config(text="Start Keyboard", state="disabled",
+                                  bg="SystemButtonFace", fg="black")
+            self.status.config(text="listening continuously - Stop Live to end")
+        elif mode == "voice" or status == "recording":
+            self.mode_label.config(text="VOICE  - recording", fg="#e74c3c")
+            self.button.config(text="Stop Recording", bg="#e74c3c",
+                               fg="white", state="normal")
+            self.kb_button.config(text="Start Keyboard", state="disabled",
+                                  bg="SystemButtonFace", fg="black")
+            self.status.config(text="release Right Ctrl (or click) to send")
+        elif mode == "text":
+            self.mode_label.config(text="TEXT  - typing", fg="#3b82f6")
+            self.button.config(text="(typing...)", state="disabled",
+                               bg="SystemButtonFace", fg="black")
+            self.kb_button.config(text="Stop & Send", state="normal",
+                                  bg="#3b82f6", fg="white")
+            self.status.config(text="type now - click Stop & Send when done")
+        elif status == "processing":
+            self.mode_label.config(text="PROCESSING", fg="#b8860b")
+            self.button.config(text="working...", state="disabled",
+                               bg="SystemButtonFace", fg="black")
+            self.kb_button.config(text="Start Keyboard", state="disabled",
+                                  bg="SystemButtonFace", fg="black")
+            self.status.config(text="transcribing / asking the model...")
+        else:
+            self.mode_label.config(text="IDLE", fg="#2ecc71")
+            self.button.config(text="Start Recording", bg="#2ecc71",
+                               fg="white", state="normal")
+            self.kb_button.config(text="Start Keyboard", state="normal",
+                                  bg="SystemButtonFace", fg="black")
+            self.status.config(text="talk: Right Ctrl  |  type / live: buttons")
+        self.root.after(250, self._refresh)
+
+    def run(self):
+        self.root.mainloop()
+
+
+# ---------------------------------- main ----------------------------------- #
+
+def load_models(window):
+    try:
+        CONTROLLER.recorder = AudioRecorder()
+        log.info("audio device: %s", CONTROLLER.recorder.device_name)
+    except Exception as e:  # noqa: BLE001
+        log.exception("audio init failed")
+        STATE.update(answer=f"Audio error: {e}")
+        return
+    try:
+        CONTROLLER.transcriber = Transcriber()
+        log.info("whisper loaded: %s", WHISPER_MODEL_SIZE)
+    except Exception:  # noqa: BLE001
+        log.exception("whisper init failed")
+        return
+    window.enable()
+    log.info("ready")
+
+
+def main():
+    log.info("starting up")
+    try:
+        phone_url = start_web_server()
+    except Exception as e:  # noqa: BLE001
+        # No web server = no phone display; tell the user instead of dying
+        # silently with no window.
+        try:
+            from tkinter import messagebox
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("Voice Answer", str(e))
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    window = ControlWindow(phone_url)
+
+    threading.Thread(target=load_models, args=(window,), daemon=True).start()
+    if CONTROLLER.engine == "offline":
+        threading.Thread(target=warm_up_llm, daemon=True).start()
+
+    try:
+        import keyboard
+        keyboard.add_hotkey(HOTKEY_TOGGLE, CONTROLLER.toggle)
+        keyboard.add_hotkey(HOTKEY_QUIT,
+                            lambda: window.root.after(0, window.root.destroy))
+        log.info("hotkeys ready: %s / %s", HOTKEY_TOGGLE, HOTKEY_QUIT)
+    except Exception:  # noqa: BLE001
+        log.exception("keyboard hotkeys unavailable")
+
+    KEYS.install()
+
+    window.run()
+
+    log.info("shutting down")
+    LIVE.stop()
+    KEYS.cleanup()
+    if CONTROLLER.recorder is not None:
+        try:
+            CONTROLLER.recorder.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+if __name__ == "__main__":
+    main()

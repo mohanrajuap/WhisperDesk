@@ -1,0 +1,10 @@
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Runtime artifacts (may contain personal transcripts / local network info)
+voice_answer.log
+PHONE_URL.txt
+
+# Local test scratch
+_test_silence.wav

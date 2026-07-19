@@ -1,0 +1,435 @@
+"""
+Tests for voice_answer_bg.pyw.
+
+Run:  python test_voice_answer.py
+
+Covers pure logic (audio downmix, transcript cleanup, prompt building,
+state/history/context, config), the streaming LLM clients against fake
+local HTTP servers, and the real phone web endpoints.
+
+Optional extras (auto-skipped when unavailable):
+  - a real Ollama round-trip if a server answers on localhost:11434
+  - a real Whisper transcription of silence if VA_TEST_WHISPER=1
+"""
+
+import importlib.util
+import json
+import os
+import threading
+import types
+import unittest
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import requests
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP = os.path.join(HERE, "voice_answer_bg.pyw")
+
+spec = importlib.util.spec_from_file_location("voice_answer_bg", APP)
+va = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(va)
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+
+def serve(handler_cls):
+    """Start a throwaway local HTTP server; returns (server, base_url)."""
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+class FakeOllama(BaseHTTPRequestHandler):
+    """Speaks Ollama's streaming NDJSON chat protocol."""
+    last_payload = None
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        FakeOllama.last_payload = json.loads(self.rfile.read(n) or b"{}")
+        self.send_response(200)
+        self.end_headers()
+        for piece in ("Hello", " world", "!"):
+            line = json.dumps({"message": {"content": piece}}) + "\n"
+            self.wfile.write(line.encode())
+        done = json.dumps({"done": True, "message": {"content": ""}}) + "\n"
+        self.wfile.write(done.encode())
+
+
+class FakeSSE(BaseHTTPRequestHandler):
+    """Speaks the OpenAI-compatible SSE streaming protocol."""
+    last_payload = None
+    body_mode = "sse"  # sse | json | error
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        FakeSSE.last_payload = json.loads(self.rfile.read(n) or b"{}")
+        if FakeSSE.body_mode == "error":
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b'{"error": {"message": "bad model"}}')
+            return
+        self.send_response(200)
+        self.end_headers()
+        if FakeSSE.body_mode == "json":  # endpoint that ignores stream=True
+            body = {"choices": [{"message": {"content": "plain answer"}}]}
+            self.wfile.write(json.dumps(body).encode())
+            return
+        for piece in ("Hi", " there"):
+            data = {"choices": [{"delta": {"content": piece}}]}
+            self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+def seg(text, no_speech_prob=0.0, avg_logprob=-0.3):
+    return types.SimpleNamespace(text=text, no_speech_prob=no_speech_prob,
+                                 avg_logprob=avg_logprob)
+
+
+class TestAudio(unittest.TestCase):
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_downmix_stereo_48k_to_mono_16k(self):
+        n = 24000  # 0.5 s at 48 kHz
+        left = np.full(n, 1000, dtype=np.int16)
+        right = np.full(n, 3000, dtype=np.int16)
+        raw = np.column_stack([left, right]).ravel().tobytes()
+        out, ch, rate = va.downmix_for_whisper(raw, 2, 48000)
+        self.assertEqual(ch, 1)
+        self.assertEqual(rate, 16000)
+        arr = np.frombuffer(out, dtype=np.int16)
+        self.assertAlmostEqual(len(arr), 8000, delta=2)  # 0.5 s at 16 kHz
+        # Mean of the two channels.
+        self.assertTrue(np.all(np.abs(arr.astype(int) - 2000) <= 1))
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_downmix_mono_16k_passthrough(self):
+        raw = np.full(1600, 123, dtype=np.int16).tobytes()
+        out, ch, rate = va.downmix_for_whisper(raw, 1, 16000)
+        self.assertEqual((ch, rate), (1, 16000))
+        self.assertEqual(len(np.frombuffer(out, dtype=np.int16)), 1600)
+
+    def test_downmix_empty_is_safe(self):
+        out, ch, rate = va.downmix_for_whisper(b"", 2, 48000)
+        self.assertEqual(out, b"")
+
+
+class TestTranscriptCleanup(unittest.TestCase):
+    def test_junk_hallucinations_dropped(self):
+        for junk in ("Thanks for watching!", " thank you. ", "you", "Bye."):
+            self.assertEqual(va.clean_transcript(junk), "", junk)
+
+    def test_real_text_kept_and_normalized(self):
+        out = va.clean_transcript("  how   do I use\ngrep  ")
+        self.assertEqual(out, "how do I use grep")
+
+    def test_merge_drops_low_confidence_noise(self):
+        segments = [
+            seg("How do I list files?"),
+            seg("Thank you.", no_speech_prob=0.9, avg_logprob=-1.5),
+        ]
+        self.assertEqual(va.merge_segments(segments), "How do I list files?")
+
+    def test_merge_keeps_confident_segments(self):
+        segments = [seg("SELECT count(*)", no_speech_prob=0.9,
+                        avg_logprob=-0.2)]
+        self.assertEqual(va.merge_segments(segments), "SELECT count(*)")
+
+    def test_merge_collapses_repetition_loop(self):
+        segments = [seg("show open ports"), seg("show open ports"),
+                    seg("with netstat")]
+        self.assertEqual(va.merge_segments(segments),
+                         "show open ports with netstat")
+
+
+class TestPromptBuilding(unittest.TestCase):
+    def setUp(self):
+        self._topic = va.CONTROLLER.topic
+
+    def tearDown(self):
+        va.CONTROLLER.topic = self._topic
+        va.CONTROLLER.context = []
+
+    def test_compose_voice_with_topic(self):
+        va.CONTROLLER.topic = "SQL"
+        out = va.CONTROLLER.compose("how to join two tables", "voice")
+        self.assertIn("Topic context:", out)
+        self.assertIn("speech recognition", out)
+        self.assertIn("how to join two tables", out)
+
+    def test_compose_typed_is_marked_exact(self):
+        out = va.CONTROLLER.compose("chmod 755 vs 777", "text")
+        self.assertIn("typed, exact", out)
+        self.assertNotIn("speech recognition", out)
+
+    def test_compose_general_topic_has_no_context_line(self):
+        va.CONTROLLER.topic = "General"
+        out = va.CONTROLLER.compose("hello", "voice")
+        self.assertNotIn("Topic context:", out)
+
+    def test_context_remember_and_cap(self):
+        for i in range(5):
+            va.CONTROLLER.remember(f"q{i}", f"a{i}")
+        ctx = va.CONTROLLER.recent_context()
+        self.assertEqual(len(ctx), min(5, va.CONTEXT_TURNS))
+        if ctx:
+            self.assertEqual(ctx[-1], ("q4", "a4"))
+
+    def test_system_prompt_covers_both_sources(self):
+        self.assertIn("speech recognition", va.SYSTEM_PROMPT)
+        self.assertIn("typed", va.SYSTEM_PROMPT)
+
+
+class TestState(unittest.TestCase):
+    def tearDown(self):
+        va.STATE.history = []
+
+    def test_history_capped_and_in_snapshot(self):
+        va.STATE.history = []
+        for i in range(va.HISTORY_MAX + 5):
+            va.STATE.add_history(f"q{i}", f"a{i}")
+        snap = va.STATE.snapshot()
+        self.assertEqual(len(snap["history"]), va.HISTORY_MAX)
+        self.assertEqual(snap["history"][-1]["q"],
+                         f"q{va.HISTORY_MAX + 4}")
+
+    def test_empty_answer_not_recorded(self):
+        va.STATE.history = []
+        va.STATE.add_history("q", "")
+        self.assertEqual(va.STATE.snapshot()["history"], [])
+
+    def test_clear_history(self):
+        va.STATE.add_history("q", "a")
+        va.STATE.clear_history()
+        self.assertEqual(va.STATE.snapshot()["history"], [])
+
+
+class TestAnswerDisplay(unittest.TestCase):
+    """The clean question, not the composed LLM prompt, must be shown and
+    stored (regression guard for the topic/source scaffolding leak)."""
+
+    def setUp(self):
+        self.srv, url = serve(FakeOllama)
+        self._url, self._topic = va.OLLAMA_URL, va.CONTROLLER.topic
+        va.OLLAMA_URL = url
+        va.CONTROLLER.topic = "SQL"
+        va.CONTROLLER.context = []
+        va.STATE.history = []
+
+    def tearDown(self):
+        va.OLLAMA_URL = self._url
+        va.CONTROLLER.set_topic(self._topic)
+        va.CONTROLLER.context = []
+        va.STATE.history = []
+        self.srv.shutdown()
+
+    def test_display_and_history_are_clean_question(self):
+        va.CONTROLLER._answer("how do I join tables", "keyboard text",
+                              source="text")
+        snap = va.STATE.snapshot()
+        self.assertEqual(snap["transcript"], "how do I join tables")
+        self.assertEqual(snap["history"][-1]["q"], "how do I join tables")
+        # But the LLM actually received the composed, scaffolded prompt.
+        sent = FakeOllama.last_payload["messages"][-1]["content"]
+        self.assertIn("Topic context:", sent)
+        self.assertIn("typed, exact", sent)
+        # And follow-up context stores the clean question, not scaffolding.
+        self.assertEqual(va.CONTROLLER.context[-1][0], "how do I join tables")
+
+
+class TestOllamaClient(unittest.TestCase):
+    def setUp(self):
+        self.srv, url = serve(FakeOllama)
+        self._old_url = va.OLLAMA_URL
+        va.OLLAMA_URL = url
+
+    def tearDown(self):
+        va.OLLAMA_URL = self._old_url
+        self.srv.shutdown()
+
+    def test_streaming_answer_and_deltas(self):
+        deltas = []
+        ans = va.ask_llm("What is grep?", style="Be brief.",
+                         engine="offline", history=[("q1", "a1")],
+                         on_delta=deltas.append)
+        self.assertEqual(ans, "Hello world!")
+        self.assertEqual(deltas, ["Hello", "Hello world", "Hello world!"])
+
+    def test_payload_shape(self):
+        va.ask_llm("What is grep?", style="Be brief.", engine="offline",
+                   history=[("q1", "a1")])
+        p = FakeOllama.last_payload
+        self.assertTrue(p["stream"])
+        self.assertEqual(p["keep_alive"], va.OLLAMA_KEEP_ALIVE)
+        self.assertEqual(p["options"]["temperature"], va.LLM_TEMPERATURE)
+        if va.MAX_ANSWER_TOKENS > 0:
+            self.assertEqual(p["options"]["num_predict"],
+                             va.MAX_ANSWER_TOKENS)
+        msgs = p["messages"]
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertTrue(msgs[0]["content"].endswith("Be brief."))
+        self.assertEqual([m["role"] for m in msgs[1:]],
+                         ["user", "assistant", "user"])
+        self.assertEqual(msgs[1]["content"], "q1")
+        self.assertEqual(msgs[-1]["content"], "What is grep?")
+
+    def test_warm_up_sends_empty_messages(self):
+        va.warm_up_llm()
+        p = FakeOllama.last_payload
+        self.assertEqual(p["messages"], [])
+        self.assertEqual(p["keep_alive"], va.OLLAMA_KEEP_ALIVE)
+
+
+class TestOnlineClient(unittest.TestCase):
+    def setUp(self):
+        self.srv, url = serve(FakeSSE)
+        self._old = (va.ONLINE_API_URL, va.ONLINE_API_KEY)
+        va.ONLINE_API_URL = url
+        va.ONLINE_API_KEY = "test-key"
+        FakeSSE.body_mode = "sse"
+
+    def tearDown(self):
+        va.ONLINE_API_URL, va.ONLINE_API_KEY = self._old
+        self.srv.shutdown()
+
+    def test_sse_streaming(self):
+        deltas = []
+        ans = va.ask_llm("hello", engine="online", on_delta=deltas.append)
+        self.assertEqual(ans, "Hi there")
+        self.assertEqual(deltas, ["Hi", "Hi there"])
+        p = FakeSSE.last_payload
+        self.assertEqual(p["temperature"], va.LLM_TEMPERATURE)
+        if va.MAX_ANSWER_TOKENS > 0:
+            self.assertEqual(p["max_tokens"], va.MAX_ANSWER_TOKENS)
+
+    def test_non_streaming_endpoint_fallback(self):
+        FakeSSE.body_mode = "json"
+        self.assertEqual(va.ask_llm("hello", engine="online"),
+                         "plain answer")
+
+    def test_http_error_is_reported_not_raised(self):
+        FakeSSE.body_mode = "error"
+        out = va.ask_llm("hello", engine="online")
+        self.assertIn("400", out)
+        self.assertIn("bad model", out)
+
+    def test_missing_key_message(self):
+        va.ONLINE_API_KEY = ""
+        out = va.ask_llm("hello", engine="online")
+        self.assertIn("API key", out)
+
+
+class TestWebEndpoints(unittest.TestCase):
+    def setUp(self):
+        self.srv, self.url = serve(va.Handler)
+        self._topic = va.CONTROLLER.topic
+
+    def tearDown(self):
+        va.CONTROLLER.set_topic(self._topic)
+        self.srv.shutdown()
+
+    def test_phone_page_served(self):
+        r = requests.get(self.url + "/", timeout=5)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Voice Answer", r.text)
+        self.assertIn("renderHistory", r.text)  # history UI present
+
+    def test_state_has_all_fields(self):
+        s = requests.get(self.url + "/state", timeout=5).json()
+        for key in ("version", "mode", "status", "topic", "topics",
+                    "answer_mode", "engine", "transcript", "answer",
+                    "history"):
+            self.assertIn(key, s)
+
+    def test_topic_change_roundtrip(self):
+        r = requests.post(self.url + "/topic?name=SQL", timeout=5)
+        self.assertTrue(r.json()["ok"])
+        self.assertEqual(va.CONTROLLER.topic, "SQL")
+
+    def test_unknown_path_404(self):
+        r = requests.get(self.url + "/nope", timeout=5)
+        self.assertEqual(r.status_code, 404)
+
+    def test_clear_endpoint(self):
+        va.STATE.add_history("q", "a")
+        r = requests.post(self.url + "/clear", timeout=5)
+        self.assertTrue(r.json()["ok"])
+        self.assertEqual(va.STATE.snapshot()["history"], [])
+
+    def test_copy_and_clear_ui_present(self):
+        html = requests.get(self.url + "/", timeout=5).text
+        self.assertIn("copyAnswer", html)
+        self.assertIn("clearHistory", html)
+
+
+class TestLanguageTopics(unittest.TestCase):
+    def test_common_languages_present(self):
+        for lang in ("Python", "Java", "JavaScript", "TypeScript", "C++",
+                     "C#", "Go", "Rust", "Git", "Docker/DevOps"):
+            self.assertIn(lang, va.TOPICS, lang)
+
+    def test_every_topic_context_is_str(self):
+        for name, ctx in va.TOPICS.items():
+            self.assertIsInstance(ctx, str, name)
+
+
+class TestConfig(unittest.TestCase):
+    def test_new_defaults_present(self):
+        for key in ("ollama_keep_alive", "max_answer_tokens",
+                    "llm_temperature", "whisper_language", "whisper_vocab",
+                    "context_turns", "history_max"):
+            self.assertIn(key, va.DEFAULT_CONFIG)
+
+    def test_derived_globals_sane(self):
+        self.assertIsInstance(va.LLM_TEMPERATURE, float)
+        self.assertGreaterEqual(va.CONTEXT_TURNS, 0)
+        self.assertGreaterEqual(va.HISTORY_MAX, 0)
+
+
+class TestRealOllama(unittest.TestCase):
+    """End-to-end against a real local Ollama, if one is running."""
+
+    def test_real_roundtrip(self):
+        try:
+            requests.get("http://localhost:11434", timeout=2)
+        except Exception:
+            self.skipTest("Ollama not running on localhost:11434")
+        old = va.MAX_ANSWER_TOKENS
+        va.MAX_ANSWER_TOKENS = 30  # keep the test fast
+        try:
+            ans = va.ask_llm("Reply with the single word OK.",
+                             engine="offline")
+        except Exception as e:  # model not pulled, etc.
+            self.skipTest(f"Ollama call failed: {e}")
+        finally:
+            va.MAX_ANSWER_TOKENS = old
+        self.assertTrue(ans.strip())
+
+
+@unittest.skipUnless(os.environ.get("VA_TEST_WHISPER") == "1",
+                     "set VA_TEST_WHISPER=1 to run the real Whisper test")
+class TestRealWhisper(unittest.TestCase):
+    def test_silence_gives_empty_transcript(self):
+        path = os.path.join(HERE, "_test_silence.wav")
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * 16000)  # 1 s of silence
+        try:
+            out = va.Transcriber().transcribe(path)
+        finally:
+            os.remove(path)
+        self.assertEqual(out, "")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

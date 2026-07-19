@@ -1,0 +1,334 @@
+# Voice Answer — offline system-audio → local LLM
+
+A small Windows app. Press one key (from any app — Teams, Zoom, a browser) to
+start recording whatever your PC is playing, press it again to stop. The app
+transcribes the audio with a local Whisper model and asks a local LLM to answer
+it, then shows the answer in an always-on-top window. **Everything runs
+offline** — no audio or text leaves your machine.
+
+```
+[System audio: Teams/any app]  ->  WASAPI loopback capture
+     ->  faster-whisper (speech → text, on CPU)
+     ->  Ollama local LLM (text → answer)
+     ->  Answer shown on screen
+```
+
+## Recommended models (CPU-only, modest laptop)
+
+**Speech-to-text — faster-whisper `base` (int8).**
+Runs on CPU with no GPU. Because transcription happens *after* you stop
+recording (not live), `base` gives a good accuracy/speed balance. Use `tiny`
+if it feels slow, or `small` for better accuracy if you can wait a bit longer.
+Set with the `VA_WHISPER_MODEL` environment variable.
+
+**LLM — Llama 3.2 3B (`llama3.2:3b`, Q4) via Ollama.**
+One of the best small models that runs comfortably on CPU with ~8 GB RAM.
+Good alternatives, in rough order of capability vs. weight:
+
+| Model | Ollama name | Notes |
+|-------|-------------|-------|
+| Llama 3.2 3B | `llama3.2:3b` | Solid default, ~8 GB RAM |
+| Qwen 2.5 3B | `qwen2.5:3b` | Strong reasoning/multilingual |
+| Phi-4-mini (3.8B) | `phi4-mini` | Good on tight 8 GB machines |
+| Gemma 3 4B | `gemma3:4b` | Well-rounded |
+| Llama 3.2 1B | `llama3.2:1b` | Fastest / lowest RAM, weaker |
+
+Set with `VA_OLLAMA_MODEL`.
+
+## Setup (one time)
+
+1. **Install Python 3.10+** (from python.org). During install, check
+   "Add Python to PATH".
+
+2. **Install Ollama** (the local LLM runtime) from https://ollama.com/download,
+   then pull a model in a terminal:
+   ```
+   ollama pull llama3.2:3b
+   ```
+   Ollama runs automatically in the background and serves a local API at
+   `http://localhost:11434`.
+
+3. **Install the Python packages.** In the folder with these files:
+   ```
+   pip install -r requirements.txt
+   ```
+   `PyAudioWPatch` provides the Windows WASAPI loopback capture; `faster-whisper`
+   is the speech-to-text; `keyboard` enables the global hotkey.
+
+## Run it
+
+```
+python voice_answer.py
+```
+
+- Wait for the button to turn green ("Start Recording") — the Whisper model
+  loads on first launch (and downloads once, ~150 MB for `base`).
+- **Press `Ctrl+Alt+R` from anywhere** (or click the button) to start recording
+  your system audio.
+- Press it again to stop. The transcript and the LLM's answer appear in the
+  window.
+
+The window stays on top so you can see it over Teams/Zoom.
+
+## PC control + phone display (`voice_answer_bg.pyw`)
+
+`voice_answer_bg.pyw` puts the **recording control on the PC** and shows the
+**answer on your phone**. On the PC you get a small always-on-top Record/Stop
+button *and* a global hotkey; the transcript and answer appear only on the phone
+(the phone page has no controls — it's display-only). It's a normal, visible
+process in Task Manager (not hidden from Windows).
+
+**Start it:**
+```
+pythonw voice_answer_bg.pyw
+```
+or double-click the `.pyw` file in Explorer. A small control window appears on
+the PC.
+
+On startup it creates **`PHONE_URL.txt`** next to the script with an address
+like `http://192.168.1.23:8600`. Open that on your phone's browser (same Wi-Fi
+as the PC) and leave the page open — it updates automatically.
+
+**Use it — two input modes, both controlled on the PC:**
+
+- **Voice:** hold **Right Ctrl** for 2 seconds → it starts recording your system
+  audio (badge/mode shows VOICE). Release Right Ctrl → it transcribes and sends
+  to the LLM. (You can also click **Start/Stop** on the PC window or press
+  `Ctrl+Alt+R`.)
+- **Text:** two ways to start — hold **Caps Lock** 2 seconds, **or click the
+  "Start Keyboard" button** on the PC window. Then type your question; your
+  keystrokes are captured by this app only (blocked from other apps and not shown
+  anywhere on the PC). To send, **click "Stop & Send"** (or press **Enter twice**).
+  Press **Esc** to cancel.
+- The current **mode** (IDLE / VOICE / TEXT / PROCESSING) is shown on the PC
+  window and on the phone. The transcript/typed text and the answer appear on the
+  phone.
+- `Ctrl+Alt+Q` — quit (or close the window / end the `pythonw` task).
+
+> The laptop **FN key cannot be used** — it's handled inside the keyboard
+> hardware and never reaches Windows, so no software can detect it. That's why
+> text mode uses Caps Lock.
+>
+> If, in text mode, your typing still leaks into other apps, run the app **as
+> administrator** (blocking keystrokes globally needs elevated rights).
+
+### Settings: `config.json`
+
+All settings live in **`config.json`** next to the app (created automatically on
+first run). Edit it and **restart** the app to apply. The hold time defaults to a
+quick **0.8 seconds** — lower it for faster triggering, raise it if it fires by
+accident.
+
+```json
+{
+  "voice_key": "right ctrl",
+  "text_key": "caps lock",
+  "hold_seconds": 0.8,
+  "enters_to_send": 2,
+  "whisper_model": "base",
+  "ollama_model": "llama3.2:3b",
+  "ollama_url": "http://localhost:11434/api/chat",
+  "web_port": 8600,
+  "hotkey_toggle": "ctrl+alt+r",
+  "hotkey_quit": "ctrl+alt+q"
+}
+```
+
+- `hold_seconds` — how long to hold Right Ctrl / Caps Lock before it activates
+  (e.g. `0.5` for very fast, `1.5` for safer).
+- `enters_to_send` — how many Enter presses end typing in text mode.
+- `voice_key` / `text_key` — any key name the `keyboard` library understands
+  (e.g. `right ctrl`, `right shift`, `scroll lock`, `pause`).
+- `whisper_model` — `tiny` (fastest) / `base` / `small` (most accurate).
+- `ollama_keep_alive` — how long Ollama keeps the model loaded in RAM after an
+  answer (`30m`, `2h`, `-1` = forever). Removes the model-reload stall after
+  the app has been idle.
+- `max_answer_tokens` — hard cap on answer length; `0` = unlimited. Shorter
+  caps mean faster answers (pairs well with Interview mode).
+- `llm_temperature` — sampling temperature for both engines. Low (`0.3`,
+  the default) keeps answers factual and consistent; raise toward `0.8` for
+  more creative phrasing.
+- `whisper_language` — force the transcript language (e.g. `en`); `""` = auto-
+  detect (slower, can guess wrong).
+- `whisper_vocab` — comma-separated technical terms given to Whisper as a
+  vocabulary hint so commands like `grep` / `chmod` / `kubectl` and SQL terms
+  transcribe correctly. Add your own domain words.
+- `context_turns` — how many previous Q&A pairs are sent back to the LLM so
+  follow-ups like "explain that more" work; `0` disables.
+- `history_max` — how many past answers the phone page keeps in its History
+  list.
+
+### Topics (helps with cut-off questions)
+
+Pick a **Topic** on the PC dropdown or the phone dropdown, and the app
+automatically adds that context before your question — e.g. choosing **Unix
+commands** sends "This is a question about Unix/Linux shell commands…" ahead of
+whatever you asked. This keeps answers on-domain and greatly helps when a spoken
+question gets half-captured because recording started late. The selection stays
+in sync between PC and phone.
+
+Add or edit topics in `config.json` under `"topics"` — each entry is
+`"Topic name": "context sentence added before the question"`. Set `"default_topic"`
+to whichever should be selected at startup. An empty context (`""`, like
+"General") adds nothing.
+
+**Built-in programming-language topics:** Python, Java, JavaScript, TypeScript,
+C, C++, C#, Go, Rust, Ruby, PHP, Swift, Kotlin, HTML/CSS, React, Docker/DevOps,
+and Git — plus the original Unix / SQL / Shell / Programming topics. Picking one
+tells the model to answer in that language's idioms, and the matching keywords
+are also in `whisper_vocab` so the language names transcribe correctly.
+
+### Mode (answer style)
+
+A second dropdown, **Mode**, controls *how* the model answers — independent of
+topic. Built in:
+
+- **General** — normal answers.
+- **Interview** — short and crisp: direct answer first, then 2-3 quick points.
+  Good for speaking aloud; no long walls of text.
+- **Study** — detailed and educational: explains the concept with an example so
+  you can learn it.
+
+Selectable on both PC and phone, kept in sync. Edit them in `config.json` under
+`"answer_modes"` (each is `"Name": "instruction added to the system prompt"`),
+and set `"default_answer_mode"` for startup.
+
+### Engine: Offline (Ollama) or Online (Grok)
+
+An **Engine** dropdown (PC + phone) switches where answers come from:
+
+- **Offline (local)** — your local Ollama model. Fully private, no internet.
+- **Online (Grok)** — sends the question to a cloud API (xAI Grok by default, or
+  any OpenAI-compatible endpoint). Faster/smarter, but the question leaves your
+  machine and needs internet + an API key.
+
+Set your key in `config.json`:
+
+```json
+"engine": "offline",
+"online_api_url": "https://api.x.ai/v1/chat/completions",
+"online_api_key": "PASTE-YOUR-KEY-HERE",
+"online_model": "grok-2-latest"
+```
+
+Only the LLM step changes — speech is always transcribed locally. To use a
+different provider (OpenAI, Groq, OpenRouter, etc.), just change the URL and
+model; the format is OpenAI-compatible.
+
+### Speed & streaming
+
+- **Answers stream live** — text appears on the phone word-by-word as the
+  model generates it (both offline and online engines), instead of waiting
+  for the full reply.
+- **Model stays warm** — on startup (and when switching the engine to
+  Offline) the Ollama model is preloaded and kept in RAM per
+  `ollama_keep_alive`, so the first question doesn't pay a load stall.
+- **Faster transcription** — captured audio is downmixed to mono 16 kHz
+  before Whisper (instead of stereo 48 kHz), and silent clips skip Whisper
+  entirely.
+- **History on the phone** — previous questions and answers stay in a
+  scroll-back list below the current answer (`history_max` entries). A **Copy**
+  button copies the current answer; **Clear** empties the history (and the
+  follow-up context) from the phone.
+- **Follow-ups work** — the last Q&A is sent along with your next question
+  (`context_turns`), so "explain that more" refers to the previous answer.
+- **Cleaner input for the LLM** — transcripts are scrubbed before being sent:
+  Whisper's noise hallucinations ("Thanks for watching!", lone "you") are
+  dropped, low-confidence segments invented from background noise are
+  filtered, and repetition loops are collapsed. The question is then sent
+  with a labelled structure (`Topic context:` line + whether it was spoken
+  or typed), so the model knows when to expect recognition errors and when
+  the text is exact.
+
+### Tests
+
+Run the test suite any time you change the code:
+
+```
+python test_voice_answer.py
+```
+
+It covers the audio downmix, transcript cleanup, prompt building, history and
+context, config defaults, both streaming LLM clients (against fake local
+servers), and the phone web endpoints. Two extra tests run automatically when
+possible: a real Ollama round-trip (if Ollama is up), and a real Whisper
+transcription if you set `VA_TEST_WHISPER=1` first.
+
+### Live mode (continuous)
+
+Click **Start Live** (PC or phone) and the app listens continuously: it detects
+each spoken sentence, and when you pause it auto-transcribes and answers — no
+button pressing. Click **Stop Live** to end. The badge shows
+`LIVE - listening` / `LIVE - answering`.
+
+Tuning in `config.json`:
+
+- `live_threshold` — loudness that counts as speech (raise if it triggers on
+  background noise, lower if it misses quiet speech).
+- `live_silence_ms` — how long a pause ends a sentence (default 1200 ms).
+- `live_min_ms` — ignore blips shorter than this.
+
+If you switch output devices (e.g. plug in a headset) while live mode is on,
+it detects the change within a few seconds and reconnects to the new device
+automatically.
+
+Note: on a CPU-only laptop, live mode processes one utterance at a time, so
+answers can lag behind fast talkers — it keeps only the most recent pending
+utterance to avoid piling up. Bluetooth-output capture limits still apply.
+
+**First launch:** because there's no window, the one-time Whisper model download
+(~150 MB) happens silently — give it a minute the first time. Progress and any
+errors are written to **`voice_answer.log`** next to the script; check that file
+if the phone page never updates.
+
+**Windows Firewall:** the first time it runs, Windows may pop a firewall prompt
+asking to allow Python on the network. **Allow it on Private networks** — that's
+what lets your phone connect. If you dismissed it, the phone can't reach the page.
+
+**Extra config for this edition:**
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `VA_WEB_PORT` | `8600` | port the phone page is served on |
+| `VA_HOTKEY_QUIT` | `ctrl+alt+q` | hotkey to quit |
+
+> The phone page and PC never send your audio or text anywhere — the page is
+> served directly from your PC over your local Wi-Fi. If your PC and phone are on
+> different networks (e.g. phone on cellular), the phone won't be able to reach it.
+
+## Configuration (optional)
+
+Set environment variables before launching to change defaults:
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `VA_WHISPER_MODEL` | `base` | `tiny`, `base`, or `small` |
+| `VA_OLLAMA_MODEL` | `llama3.2:3b` | any pulled Ollama model |
+| `VA_HOTKEY` | `ctrl+alt+r` | global toggle hotkey |
+| `VA_OLLAMA_URL` | `http://localhost:11434/api/chat` | Ollama endpoint |
+
+Example (PowerShell):
+```
+$env:VA_WHISPER_MODEL="small"; $env:VA_OLLAMA_MODEL="qwen2.5:3b"; python voice_answer.py
+```
+
+## Notes & troubleshooting
+
+- **Captures what you *hear*** (system output), not your microphone. Make sure
+  audio is actually playing when you record — if the meeting is muted or your
+  headphones aren't the default output, there'll be nothing to capture.
+- **"No WASAPI loopback device found"** — set your speakers/headphones as the
+  Windows default output device, then restart the app.
+- **Global hotkey not firing** — the `keyboard` library sometimes needs the app
+  to be run "as administrator" to receive keys while another app is focused.
+  The on-screen button always works.
+- **"Could not reach Ollama"** — make sure Ollama is installed and running, and
+  that you've pulled the model (`ollama list` to check).
+- **Slow?** Use `VA_WHISPER_MODEL=tiny` and/or `VA_OLLAMA_MODEL=llama3.2:1b`.
+
+## Making it multi-platform later
+
+The capture layer is the only Windows-specific piece. For macOS you'd swap
+`PyAudioWPatch` for a virtual audio device (BlackHole) or ScreenCaptureKit; for
+Linux, a PulseAudio/PipeWire monitor source. The transcription and LLM layers
+are already cross-platform.
