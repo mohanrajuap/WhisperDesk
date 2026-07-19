@@ -218,15 +218,19 @@ class TestAnswerDisplay(unittest.TestCase):
 
     def setUp(self):
         self.srv, url = serve(FakeOllama)
-        self._url, self._topic = va.OLLAMA_URL, va.CONTROLLER.topic
+        self._url = va.OLLAMA_URL
+        self._topic = va.CONTROLLER.topic
+        self._engine = va.CONTROLLER.engine
         va.OLLAMA_URL = url
         va.CONTROLLER.topic = "SQL"
+        va.CONTROLLER.engine = "offline"  # force the fake Ollama path
         va.CONTROLLER.context = []
         va.STATE.history = []
 
     def tearDown(self):
         va.OLLAMA_URL = self._url
         va.CONTROLLER.set_topic(self._topic)
+        va.CONTROLLER.engine = self._engine
         va.CONTROLLER.context = []
         va.STATE.history = []
         self.srv.shutdown()
@@ -327,6 +331,69 @@ class TestOnlineClient(unittest.TestCase):
         self.assertIn("API key", out)
 
 
+class FakeTags(BaseHTTPRequestHandler):
+    """Serves Ollama's /api/tags and an OpenAI-style /models."""
+    tags_models = ["llama3.2:3b"]
+    models_status = 200
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path.startswith("/api/tags"):
+            body = {"models": [{"name": n} for n in FakeTags.tags_models]}
+            data = json.dumps(body).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path.startswith("/models"):
+            self.send_response(FakeTags.models_status)
+            self.end_headers()
+            self.wfile.write(b'{"data": []}')
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class TestConnectionCheck(unittest.TestCase):
+    def setUp(self):
+        self.srv, self.base = serve(FakeTags)
+        self._save = (va.OLLAMA_URL, va.OLLAMA_MODEL, va.ONLINE_API_URL,
+                      va.ONLINE_API_KEY)
+        va.OLLAMA_URL = self.base + "/api/chat"
+        va.ONLINE_API_URL = self.base + "/chat/completions"
+        va.ONLINE_API_KEY = "sk-test"
+        FakeTags.tags_models = ["llama3.2:3b"]
+        FakeTags.models_status = 200
+
+    def tearDown(self):
+        (va.OLLAMA_URL, va.OLLAMA_MODEL, va.ONLINE_API_URL,
+         va.ONLINE_API_KEY) = self._save
+        self.srv.shutdown()
+
+    def test_all_ok(self):
+        va.OLLAMA_MODEL = "llama3.2:3b"
+        res = va.check_connections()
+        self.assertIn("OFFLINE: OK", res)
+        self.assertIn("ONLINE: OK", res)
+
+    def test_model_not_pulled(self):
+        va.OLLAMA_MODEL = "mistral:7b"
+        res = va.check_connections()
+        self.assertIn("not pulled", res)
+
+    def test_online_key_rejected(self):
+        va.OLLAMA_MODEL = "llama3.2:3b"
+        FakeTags.models_status = 401
+        res = va.check_connections()
+        self.assertIn("key rejected", res)
+
+    def test_online_no_key(self):
+        va.ONLINE_API_KEY = ""
+        res = va.check_connections()
+        self.assertIn("no API key", res)
+
+
 class TestWebEndpoints(unittest.TestCase):
     def setUp(self):
         self.srv, self.url = serve(va.Handler)
@@ -368,6 +435,12 @@ class TestWebEndpoints(unittest.TestCase):
         html = requests.get(self.url + "/", timeout=5).text
         self.assertIn("copyAnswer", html)
         self.assertIn("clearHistory", html)
+        self.assertIn("checkConn", html)
+
+    def test_check_endpoint(self):
+        r = requests.post(self.url + "/check", timeout=15)
+        self.assertTrue(r.json()["ok"])
+        self.assertIn("result", r.json())
 
 
 class TestLanguageTopics(unittest.TestCase):

@@ -78,12 +78,23 @@ button *and* a global hotkey; the transcript and answer appear only on the phone
 (the phone page has no controls — it's display-only). It's a normal, visible
 process in Task Manager (not hidden from Windows).
 
-**Start it:**
+**Start it (easiest — like opening any app):** double-click the **"Voice
+Answer"** icon on your Desktop (created by `_make_shortcut.vbs`; re-run that
+script if you ever need to recreate it). You can also double-click
+**`Start Voice Answer.bat`** in this folder, or run it manually:
 ```
 pythonw voice_answer_bg.pyw
 ```
-or double-click the `.pyw` file in Explorer. A small control window appears on
-the PC.
+A small control window appears on the PC.
+
+**On the PC control window you also get:**
+- **Check connections** — tests both engines at once and shows the result:
+  whether Ollama is running and the model is pulled (offline), and whether the
+  API endpoint is reachable and the key is accepted (online). Also available on
+  the phone via the **Check connections** button, and it never spends tokens.
+- **Restart** — relaunches the app cleanly in a fresh process (handy after
+  changing `config.json`, or to clear an intermittent audio-device glitch)
+  without you having to find and kill it first.
 
 On startup it creates **`PHONE_URL.txt`** next to the script with an address
 like `http://192.168.1.23:8600`. Open that on your phone's browser (same Wi-Fi

@@ -29,12 +29,14 @@ import socket
 import logging
 import tempfile
 import threading
+import subprocess
 from urllib.parse import urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import queue
 import requests
 import tkinter as tk
+from tkinter import messagebox
 
 try:
     import numpy as np
@@ -549,6 +551,60 @@ def warm_up_llm():
                  OLLAMA_KEEP_ALIVE)
     except Exception:  # noqa: BLE001
         log.info("ollama warm-up skipped (not reachable)")
+
+
+def check_connections():
+    """Test both engines and return a short human-readable report:
+    OFFLINE = is Ollama up and is the model pulled; ONLINE = is the API
+    endpoint reachable and the key accepted."""
+    lines = []
+
+    # --- Offline: Ollama ---
+    tags_url = OLLAMA_URL.replace("/api/chat", "/api/tags")
+    try:
+        r = requests.get(tags_url, timeout=5)
+        if r.status_code == 200:
+            names = [m.get("name", "") for m in r.json().get("models", [])]
+            base = OLLAMA_MODEL.split(":")[0]
+            ready = any(n == OLLAMA_MODEL or n.split(":")[0] == base
+                        for n in names)
+            if ready:
+                lines.append(f"OFFLINE: OK - Ollama up, model "
+                             f"'{OLLAMA_MODEL}' ready.")
+            else:
+                lines.append(f"OFFLINE: Ollama is up, but model "
+                             f"'{OLLAMA_MODEL}' is not pulled. Run:  "
+                             f"ollama pull {OLLAMA_MODEL}")
+        else:
+            lines.append(f"OFFLINE: Ollama returned HTTP {r.status_code}.")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"OFFLINE: Ollama not reachable - is it running? ({e})")
+
+    # --- Online: API key + endpoint ---
+    if not ONLINE_API_KEY:
+        lines.append("ONLINE: no API key set in config.json "
+                     "(\"online_api_key\").")
+    else:
+        models_url = ONLINE_API_URL.replace("/chat/completions", "/models")
+        try:
+            r = requests.get(models_url,
+                             headers={"Authorization": "Bearer "
+                                      + ONLINE_API_KEY}, timeout=10)
+            if r.status_code == 200:
+                lines.append(f"ONLINE: OK - endpoint reachable, key accepted "
+                             f"(model '{ONLINE_MODEL}').")
+            elif r.status_code in (401, 403):
+                lines.append(f"ONLINE: key rejected (HTTP {r.status_code}). "
+                             f"Check online_api_key.")
+            else:
+                lines.append(f"ONLINE: reachable but HTTP {r.status_code} "
+                             f"on /models.")
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"ONLINE: endpoint not reachable ({e}).")
+
+    result = "\n".join(lines)
+    log.info("connection check:\n%s", result)
+    return result
 
 
 # ------------------------------ shared state ------------------------------- #
@@ -1193,6 +1249,9 @@ PHONE_HTML = """<!doctype html>
   #livebtn { flex:1; padding:7px 8px; border:0; border-radius:8px;
              font-size:13px; font-weight:600; color:#fff; background:#3b82f6; }
   #livebtn.on { background:#e74c3c; }
+  #checkbtn { flex:1; padding:7px 8px; border:1px solid #262b36;
+              border-radius:8px; font-size:13px; font-weight:600;
+              color:#cfd3da; background:#171a21; }
   details.inputbox { margin:2px 14px 6px; font-size:12px; color:#7f858f; }
   details.inputbox summary { cursor:pointer; padding:4px 0; list-style:none; }
   details.inputbox summary::-webkit-details-marker { display:none; }
@@ -1228,6 +1287,9 @@ PHONE_HTML = """<!doctype html>
 <div class="controls">
   <select id="engine" onchange="setEngine()"></select>
   <button id="livebtn" onclick="toggleLive()">Live: OFF</button>
+</div>
+<div class="controls">
+  <button id="checkbtn" onclick="checkConn()">Check connections</button>
 </div>
 <div id="transcript" class="qline">-</div>
 <details class="inputbox">
@@ -1315,6 +1377,11 @@ async function setEngine(){
 }
 async function toggleLive(){
   try{ await fetch('/live', {method:'POST'}); }catch(e){}
+  poll();
+}
+async function checkConn(){
+  document.getElementById('answer').textContent = 'Checking connections...';
+  try{ await fetch('/check', {method:'POST'}); }catch(e){}
   poll();
 }
 async function copyAnswer(){
@@ -1416,6 +1483,11 @@ class Handler(BaseHTTPRequestHandler):
             STATE.clear_history()
             CONTROLLER.context = []
             self._send(200, json.dumps({"ok": True}), "application/json")
+        elif self.path.startswith("/check"):
+            res = check_connections()
+            STATE.update(answer=res)
+            self._send(200, json.dumps({"ok": True, "result": res}),
+                       "application/json")
         else:
             self._send(404, "not found", "text/plain")
 
@@ -1432,9 +1504,13 @@ def get_lan_ip():
     return ip
 
 
+WEB_SERVER = None  # set in start_web_server; used for a clean restart
+
+
 def start_web_server():
     # Try the configured port, then a few above it, so a busy port (e.g. the
     # app already running, or a leftover process) doesn't crash startup.
+    global WEB_SERVER
     server = None
     port = WEB_PORT
     for candidate in range(WEB_PORT, WEB_PORT + 11):
@@ -1453,6 +1529,7 @@ def start_web_server():
     if port != WEB_PORT:
         log.info("using fallback web port %d (configured %d was busy)",
                  port, WEB_PORT)
+    WEB_SERVER = server
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://{get_lan_ip()}:{port}"
     with open(os.path.join(BASE_DIR, "PHONE_URL.txt"), "w") as f:
@@ -1469,7 +1546,7 @@ class ControlWindow:
     def __init__(self, phone_url):
         self.root = tk.Tk()
         self.root.title("Voice Answer")
-        self.root.geometry("310x400")
+        self.root.geometry("310x440")
         self.root.attributes("-topmost", True)
         self.root.resizable(False, False)
 
@@ -1516,6 +1593,15 @@ class ControlWindow:
                                      command=CONTROLLER.toggle_live)
         self.live_button.pack(pady=(0, 2))
 
+        util_row = tk.Frame(self.root)
+        util_row.pack(pady=(2, 2))
+        self.check_button = tk.Button(util_row, text="Check connections",
+                                      width=16, command=self._check_clicked)
+        self.check_button.pack(side="left", padx=(0, 4))
+        self.restart_button = tk.Button(util_row, text="Restart", width=8,
+                                        command=self.restart)
+        self.restart_button.pack(side="left")
+
         self.status = tk.Label(self.root, text="", fg="gray",
                                font=("Segoe UI", 9))
         self.status.pack()
@@ -1537,6 +1623,58 @@ class ControlWindow:
             KEYS.stop_text_mode(send=True)
         else:
             KEYS.start_text_mode()
+
+    def _check_clicked(self):
+        self.status.config(text="checking connections...")
+
+        def run():
+            res = check_connections()
+            STATE.update(answer=res)  # also shows on the phone
+            try:
+                self.root.after(0, lambda: (
+                    messagebox.showinfo("Connection check", res),
+                    self.status.config(text="connection check done")))
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def restart(self):
+        """Relaunch the app in a fresh process and exit this one."""
+        if not messagebox.askyesno("Restart", "Restart Voice Answer now?"):
+            return
+        log.info("restart requested from UI")
+        self.status.config(text="restarting...")
+
+        def do():
+            try:
+                LIVE.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                KEYS.cleanup()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if CONTROLLER.recorder is not None:
+                    CONTROLLER.recorder.close()
+            except Exception:  # noqa: BLE001
+                pass
+            # Free the web port before the new process tries to bind it.
+            try:
+                if WEB_SERVER is not None:
+                    WEB_SERVER.shutdown()
+                    WEB_SERVER.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                subprocess.Popen([sys.executable, os.path.abspath(__file__)],
+                                 close_fds=True)
+            except Exception:  # noqa: BLE001
+                log.exception("relaunch failed")
+            os._exit(0)
+
+        threading.Thread(target=do, daemon=True).start()
 
     def _refresh(self):
         snap = STATE.snapshot()
