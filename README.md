@@ -95,6 +95,28 @@ A small control window appears on the PC.
 - **Restart** — relaunches the app cleanly in a fresh process (handy after
   changing `config.json`, or to clear an intermittent audio-device glitch)
   without you having to find and kill it first.
+- **Mute** — mutes the audio sent to the model. While muted, voice recording
+  is blocked and live mode stops feeding the model (a red **MUTED** badge
+  shows on the phone). Click again to unmute. Available on the PC and phone.
+
+### Mouse mute control
+
+Tick **"Mouse mute"** on the PC window (or `"mouse_control": true` in
+`config.json`) to control mute/unmute with mouse buttons:
+
+- One mouse button **mutes**, another **unmutes** — set which in `config.json`:
+  ```json
+  "mouse_control": false,
+  "mouse_mute_button": "x",
+  "mouse_unmute_button": "x2"
+  ```
+  Button names: `left`, `right`, `middle`, `x` (side-back), `x2` (side-forward).
+  The side buttons (`x`/`x2`) are best — their normal back/forward action
+  rarely matters.
+- When the toggle is **on**, those buttons drive mute/unmute. When it's
+  **off**, they behave completely normally for other apps.
+- Needs the optional `mouse` package (`pip install mouse`); if it's missing the
+  toggle tells you so and stays off.
 
 On startup it creates **`PHONE_URL.txt`** next to the script with an address
 like `http://192.168.1.23:8600`. Open that on your phone's browser (same Wi-Fi

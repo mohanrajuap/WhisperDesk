@@ -394,6 +394,34 @@ class TestConnectionCheck(unittest.TestCase):
         self.assertIn("no API key", res)
 
 
+class TestMute(unittest.TestCase):
+    def tearDown(self):
+        va.CONTROLLER.set_muted(False)
+
+    def test_toggle_muted_updates_state(self):
+        va.CONTROLLER.set_muted(False)
+        va.CONTROLLER.toggle_muted()
+        self.assertTrue(va.CONTROLLER.muted)
+        self.assertTrue(va.STATE.snapshot()["muted"])
+        va.CONTROLLER.toggle_muted()
+        self.assertFalse(va.CONTROLLER.muted)
+        self.assertFalse(va.STATE.snapshot()["muted"])
+
+    def test_muted_blocks_voice_start(self):
+        # start_voice must not begin recording while muted (recorder is None
+        # here, so if it were not blocked it would raise instead of no-op).
+        va.CONTROLLER.ready = True
+        va.CONTROLLER.set_muted(True)
+        va.CONTROLLER.start_voice()
+        self.assertFalse(va.CONTROLLER.recording)
+        va.CONTROLLER.ready = False
+
+    def test_snapshot_exposes_mute_fields(self):
+        s = va.STATE.snapshot()
+        self.assertIn("muted", s)
+        self.assertIn("mouse_control", s)
+
+
 class TestWebEndpoints(unittest.TestCase):
     def setUp(self):
         self.srv, self.url = serve(va.Handler)
@@ -441,6 +469,17 @@ class TestWebEndpoints(unittest.TestCase):
         r = requests.post(self.url + "/check", timeout=15)
         self.assertTrue(r.json()["ok"])
         self.assertIn("result", r.json())
+
+    def test_mute_endpoint_toggles(self):
+        va.CONTROLLER.set_muted(False)
+        r = requests.post(self.url + "/mute", timeout=5)
+        self.assertTrue(r.json()["muted"])
+        requests.post(self.url + "/mute", timeout=5)
+        self.assertFalse(va.CONTROLLER.muted)
+
+    def test_mute_ui_present(self):
+        html = requests.get(self.url + "/", timeout=5).text
+        self.assertIn("toggleMute", html)
 
 
 class TestLanguageTopics(unittest.TestCase):

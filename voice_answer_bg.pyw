@@ -170,6 +170,12 @@ DEFAULT_CONFIG = {
                      "runtime, framework",
     "context_turns": 1,           # previous Q&A pairs sent for follow-ups
     "history_max": 20,            # answers kept in the phone History list
+    # Mouse mute control: when enabled, a mouse button mutes audio to the
+    # model and another unmutes it. When disabled, those buttons behave
+    # normally. Button names: left, right, middle, x (side-back), x2 (side-fwd).
+    "mouse_control": False,
+    "mouse_mute_button": "x",
+    "mouse_unmute_button": "x2",
 }
 
 
@@ -247,6 +253,10 @@ WHISPER_LANGUAGE = (CFG.get("whisper_language") or "").strip() or None
 WHISPER_VOCAB = (CFG.get("whisper_vocab") or "").strip() or None
 CONTEXT_TURNS = max(0, int(CFG.get("context_turns", 1)))
 HISTORY_MAX = max(0, int(CFG.get("history_max", 20)))
+
+MOUSE_CONTROL_DEFAULT = bool(CFG.get("mouse_control", False))
+MOUSE_MUTE_BTN = str(CFG.get("mouse_mute_button", "x"))
+MOUSE_UNMUTE_BTN = str(CFG.get("mouse_unmute_button", "x2"))
 
 VOICE_KEY = os.environ.get("VA_VOICE_KEY", CFG["voice_key"])
 TEXT_KEY = os.environ.get("VA_TEXT_KEY", CFG["text_key"])
@@ -622,6 +632,8 @@ class State:
         self.transcript = ""
         self.answer = ""
         self.history = []  # completed Q&A pairs shown on the phone
+        self.muted = False        # when True, audio is not sent to the model
+        self.mouse_control = MOUSE_CONTROL_DEFAULT
 
     def update(self, **kwargs):
         with self._lock:
@@ -652,6 +664,7 @@ class State:
                 "engines": ENGINE_NAMES, "capture": self.capture,
                 "transcript": self.transcript, "answer": self.answer,
                 "history": [dict(h) for h in self.history],
+                "muted": self.muted, "mouse_control": self.mouse_control,
             }
 
 
@@ -683,6 +696,8 @@ class Controller:
         self.answer_mode = DEFAULT_ANSWER_MODE
         self.engine = DEFAULT_ENGINE
         self.context = []  # last (question, answer) pairs for follow-ups
+        self.muted = False
+        self.mouse_control = MOUSE_CONTROL_DEFAULT
 
     def set_engine(self, name):
         if name in ENGINE_NAMES:
@@ -691,6 +706,24 @@ class Controller:
             log.info("engine set: %s", name)
             if name == "offline":
                 threading.Thread(target=warm_up_llm, daemon=True).start()
+
+    def set_muted(self, value):
+        """Mute/unmute audio going to the model. Muting also stops any live
+        listening from feeding the model; recording is blocked while muted."""
+        self.muted = bool(value)
+        STATE.update(muted=self.muted)
+        log.info("muted=%s", self.muted)
+
+    def toggle_muted(self):
+        self.set_muted(not self.muted)
+
+    def set_mouse_control(self, value):
+        """Enable/disable the mouse-button mute/unmute binding."""
+        want = bool(value)
+        ok = MOUSE.enable() if want else (MOUSE.disable() or True)
+        self.mouse_control = MOUSE.enabled
+        STATE.update(mouse_control=self.mouse_control)
+        return ok
 
     def recent_context(self):
         return self.context[-CONTEXT_TURNS:] if CONTEXT_TURNS else []
@@ -733,6 +766,10 @@ class Controller:
         with self._lock:
             if not self.ready or self.busy or self.mode in ("text", "live"):
                 return
+            if self.muted and not self.recording:
+                STATE.update(answer="Muted: audio is not sent to the model. "
+                             "Unmute to record.")
+                return
             if not self.recording:
                 self._start_voice()
             else:
@@ -742,6 +779,10 @@ class Controller:
         with self._lock:
             if (not self.ready or self.busy or self.recording
                     or self.mode in ("text", "live")):
+                return
+            if self.muted:
+                STATE.update(answer="Muted: audio is not sent to the model. "
+                             "Unmute to record.")
                 return
             self._start_voice()
 
@@ -962,6 +1003,15 @@ class LiveEngine:
     def _cb(self, in_data, n, t, s):
         if not self.active:
             return (in_data, pyaudio.paComplete)
+        if CONTROLLER.muted:
+            # Muted: drop incoming audio so nothing reaches the model, and
+            # discard any partial utterance already buffered.
+            if self._have_speech or self._speech:
+                self._speech = []
+                self._silence_ms = 0.0
+                self._utt_ms = 0.0
+                self._have_speech = False
+            return (in_data, pyaudio.paContinue)
         arr = np.frombuffer(in_data, dtype=np.int16)
         peak = int(np.abs(arr).max()) if arr.size else 0
         frame_ms = (arr.size / max(self._channels, 1)) / \
@@ -1222,6 +1272,70 @@ class KeyControl:
 KEYS = KeyControl()
 
 
+# --------------------------- mouse mute control ---------------------------- #
+
+class MouseControl:
+    """Optional: bind two mouse buttons to mute / unmute audio-to-model.
+
+    When enabled, the configured buttons trigger mute/unmute. When disabled,
+    the hooks are removed so the buttons do their normal thing. Needs the
+    optional `mouse` package (pip install mouse). Side buttons x / x2 are the
+    best choice since their normal action (back/forward) rarely matters.
+    """
+
+    def __init__(self):
+        self.ms = None
+        self.enabled = False
+
+    def available(self):
+        try:
+            import mouse  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
+    def enable(self):
+        if self.enabled:
+            return True
+        try:
+            import mouse
+        except ImportError:
+            log.error("mouse package missing; run: pip install mouse")
+            return False
+        self.ms = mouse
+        try:
+            mouse.on_button(self._mute, buttons=(MOUSE_MUTE_BTN,),
+                            types=("down",))
+            mouse.on_button(self._unmute, buttons=(MOUSE_UNMUTE_BTN,),
+                            types=("down",))
+        except Exception:  # noqa: BLE001
+            log.exception("could not hook mouse buttons")
+            return False
+        self.enabled = True
+        log.info("mouse control ON: mute=%s unmute=%s",
+                 MOUSE_MUTE_BTN, MOUSE_UNMUTE_BTN)
+        return True
+
+    def disable(self):
+        if not self.enabled:
+            return
+        try:
+            self.ms.unhook_all()
+        except Exception:  # noqa: BLE001
+            pass
+        self.enabled = False
+        log.info("mouse control OFF")
+
+    def _mute(self):
+        CONTROLLER.set_muted(True)
+
+    def _unmute(self):
+        CONTROLLER.set_muted(False)
+
+
+MOUSE = MouseControl()
+
+
 # ------------------------------ web (phone) -------------------------------- #
 
 PHONE_HTML = """<!doctype html>
@@ -1252,6 +1366,10 @@ PHONE_HTML = """<!doctype html>
   #checkbtn { flex:1; padding:7px 8px; border:1px solid #262b36;
               border-radius:8px; font-size:13px; font-weight:600;
               color:#cfd3da; background:#171a21; }
+  #mutebtn { flex:1; padding:7px 8px; border:0; border-radius:8px;
+             font-size:13px; font-weight:600; color:#fff; background:#6b7280; }
+  #mutebtn.muted { background:#e74c3c; }
+  .badge.muted { background:#e74c3c; color:#fff; }
   details.inputbox { margin:2px 14px 6px; font-size:12px; color:#7f858f; }
   details.inputbox summary { cursor:pointer; padding:4px 0; list-style:none; }
   details.inputbox summary::-webkit-details-marker { display:none; }
@@ -1290,6 +1408,7 @@ PHONE_HTML = """<!doctype html>
 </div>
 <div class="controls">
   <button id="checkbtn" onclick="checkConn()">Check connections</button>
+  <button id="mutebtn" onclick="toggleMute()">Mute</button>
 </div>
 <div id="transcript" class="qline">-</div>
 <details class="inputbox">
@@ -1384,6 +1503,10 @@ async function checkConn(){
   try{ await fetch('/check', {method:'POST'}); }catch(e){}
   poll();
 }
+async function toggleMute(){
+  try{ await fetch('/mute', {method:'POST'}); }catch(e){}
+  poll();
+}
 async function copyAnswer(){
   const t = document.getElementById('answer').textContent || '';
   try{ await navigator.clipboard.writeText(t); }
@@ -1418,7 +1541,11 @@ async function poll(){
     const s = await r.json();
     const [txt,cls] = labelFor(s);
     const b = document.getElementById('badge');
-    b.textContent = txt; b.className = 'badge ' + cls;
+    if (s.muted){ b.textContent = 'MUTED'; b.className = 'badge muted'; }
+    else { b.textContent = txt; b.className = 'badge ' + cls; }
+    const mb = document.getElementById('mutebtn');
+    mb.textContent = s.muted ? 'Unmute' : 'Mute';
+    mb.className = s.muted ? 'muted' : '';
     syncTopics(s);
     syncModes(s);
     syncEngine(s);
@@ -1488,6 +1615,15 @@ class Handler(BaseHTTPRequestHandler):
             STATE.update(answer=res)
             self._send(200, json.dumps({"ok": True, "result": res}),
                        "application/json")
+        elif self.path.startswith("/mute"):
+            CONTROLLER.toggle_muted()
+            self._send(200, json.dumps({"ok": True, "muted": CONTROLLER.muted}),
+                       "application/json")
+        elif self.path.startswith("/mousecontrol"):
+            ok = CONTROLLER.set_mouse_control(not CONTROLLER.mouse_control)
+            self._send(200, json.dumps({"ok": ok,
+                       "mouse_control": CONTROLLER.mouse_control}),
+                       "application/json")
         else:
             self._send(404, "not found", "text/plain")
 
@@ -1546,7 +1682,7 @@ class ControlWindow:
     def __init__(self, phone_url):
         self.root = tk.Tk()
         self.root.title("Voice Answer")
-        self.root.geometry("310x440")
+        self.root.geometry("310x490")
         self.root.attributes("-topmost", True)
         self.root.resizable(False, False)
 
@@ -1593,6 +1729,17 @@ class ControlWindow:
                                      command=CONTROLLER.toggle_live)
         self.live_button.pack(pady=(0, 2))
 
+        mute_row = tk.Frame(self.root)
+        mute_row.pack(pady=(2, 0))
+        self.mute_button = tk.Button(mute_row, text="Mute", width=8,
+                                     command=CONTROLLER.toggle_muted)
+        self.mute_button.pack(side="left", padx=(0, 6))
+        self.mouse_var = tk.BooleanVar(value=CONTROLLER.mouse_control)
+        self.mouse_check = tk.Checkbutton(
+            mute_row, text="Mouse mute", variable=self.mouse_var,
+            command=self._toggle_mouse, font=("Segoe UI", 9))
+        self.mouse_check.pack(side="left")
+
         util_row = tk.Frame(self.root)
         util_row.pack(pady=(2, 2))
         self.check_button = tk.Button(util_row, text="Check connections",
@@ -1623,6 +1770,25 @@ class ControlWindow:
             KEYS.stop_text_mode(send=True)
         else:
             KEYS.start_text_mode()
+
+    def _toggle_mouse(self):
+        want = self.mouse_var.get()
+        ok = CONTROLLER.set_mouse_control(want)
+        self.mouse_var.set(CONTROLLER.mouse_control)  # reflect real state
+        if want and not CONTROLLER.mouse_control:
+            messagebox.showwarning(
+                "Mouse control",
+                "The 'mouse' package isn't installed.\n\n"
+                "Install it, then restart:\n    pip install mouse")
+        elif CONTROLLER.mouse_control:
+            messagebox.showinfo(
+                "Mouse control",
+                f"Mouse mute is ON.\n\n"
+                f"Mute button:   {MOUSE_MUTE_BTN}\n"
+                f"Unmute button: {MOUSE_UNMUTE_BTN}\n\n"
+                f"Change these in config.json (mouse_mute_button / "
+                f"mouse_unmute_button). Button names: left, right, middle, "
+                f"x, x2.")
 
     def _check_clicked(self):
         self.status.config(text="checking connections...")
@@ -1679,6 +1845,14 @@ class ControlWindow:
     def _refresh(self):
         snap = STATE.snapshot()
         mode, status = snap["mode"], snap["status"]
+        # Mute button reflects state; mouse checkbox stays in sync with phone.
+        muted = snap.get("muted", False)
+        self.mute_button.config(
+            text="Unmute" if muted else "Mute",
+            bg="#e74c3c" if muted else "SystemButtonFace",
+            fg="white" if muted else "black")
+        if self.mouse_var.get() != snap.get("mouse_control", False):
+            self.mouse_var.set(snap.get("mouse_control", False))
         # Keep the PC dropdowns in sync if changed on the phone.
         if self.topic_var.get() != snap["topic"]:
             self.topic_var.set(snap["topic"])
@@ -1796,11 +1970,18 @@ def main():
 
     KEYS.install()
 
+    if MOUSE_CONTROL_DEFAULT:
+        if CONTROLLER.set_mouse_control(True):
+            log.info("mouse control auto-enabled from config")
+        else:
+            log.warning("mouse_control set but 'mouse' package missing")
+
     window.run()
 
     log.info("shutting down")
     LIVE.stop()
     KEYS.cleanup()
+    MOUSE.disable()
     if CONTROLLER.recorder is not None:
         try:
             CONTROLLER.recorder.close()
