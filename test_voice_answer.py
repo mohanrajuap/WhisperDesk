@@ -422,6 +422,37 @@ class TestMute(unittest.TestCase):
         self.assertIn("mouse_control", s)
 
 
+class TestLiveMuteFlush(unittest.TestCase):
+    """Muting in live mode should flush a captured utterance (so a question
+    isn't lost when you mute right after it), but drop a too-short blip."""
+
+    def tearDown(self):
+        va.CONTROLLER.set_muted(False)
+
+    def _engine(self, utt_ms):
+        le = va.LiveEngine()
+        le.active = True
+        le._channels = 1
+        le._rate = 16000
+        le._have_speech = True
+        le._speech = [b"\x01\x00" * 800]
+        le._utt_ms = utt_ms
+        return le
+
+    def test_mute_flushes_long_enough_utterance(self):
+        le = self._engine(utt_ms=va.LIVE_MIN_MS + 100)
+        va.CONTROLLER.set_muted(True)
+        le._cb(b"\x00\x00" * 320, 320, None, None)  # a muted frame
+        self.assertEqual(le._q.qsize(), 1)          # utterance was sent
+
+    def test_mute_drops_too_short_utterance(self):
+        le = self._engine(utt_ms=max(va.LIVE_MIN_MS - 200, 0))
+        va.CONTROLLER.set_muted(True)
+        le._cb(b"\x00\x00" * 320, 320, None, None)
+        self.assertEqual(le._q.qsize(), 0)          # blip discarded
+        self.assertEqual(le._speech, [])            # buffer cleared
+
+
 class TestMouseDecoder(unittest.TestCase):
     """The low-level hook decodes window messages to button names."""
 

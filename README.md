@@ -98,6 +98,9 @@ A small control window appears on the PC.
 - **Mute** — mutes the audio sent to the model. While muted, voice recording
   is blocked and live mode stops feeding the model (a red **MUTED** badge
   shows on the phone). Click again to unmute. Available on the PC and phone.
+  In **live mode**, muting also flushes the question you just captured: unmute
+  to let a question play, then mute, and that question is answered even if you
+  mute immediately (no need to wait for the usual 1s silence gap).
 
 ### Mouse mute control
 

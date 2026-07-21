@@ -1006,9 +1006,14 @@ class LiveEngine:
         if not self.active:
             return (in_data, pyaudio.paComplete)
         if CONTROLLER.muted:
-            # Muted: drop incoming audio so nothing reaches the model, and
-            # discard any partial utterance already buffered.
-            if self._have_speech or self._speech:
+            # Muting acts as "end of utterance": flush whatever speech was
+            # captured during the unmuted window (if it's long enough) so a
+            # question still gets answered even if you mute right after it -
+            # Live mode's usual 1s trailing-silence gap never happens when you
+            # mute quickly. Then ignore audio until unmuted.
+            if self._have_speech and self._speech:
+                self._flush()
+            elif self._speech:
                 self._speech = []
                 self._silence_ms = 0.0
                 self._utt_ms = 0.0
