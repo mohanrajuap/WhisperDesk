@@ -113,10 +113,15 @@ Tick **"Mouse mute"** on the PC window (or `"mouse_control": true` in
   Button names: `left`, `right`, `middle`, `x` (side-back), `x2` (side-forward).
   The side buttons (`x`/`x2`) are best — their normal back/forward action
   rarely matters.
-- When the toggle is **on**, those buttons drive mute/unmute. When it's
-  **off**, they behave completely normally for other apps.
-- Needs the optional `mouse` package (`pip install mouse`); if it's missing the
-  toggle tells you so and stays off.
+- When the toggle is **on**, those buttons drive mute/unmute **and their normal
+  action is blocked** (a low-level Windows hook swallows them), so pressing the
+  side button won't also trigger browser back/forward. When the toggle is
+  **off**, the hook is removed and the buttons behave completely normally.
+- To also block the buttons inside an app that's running **as administrator**,
+  start Voice Answer as administrator too (Windows UIPI).
+- Use `map_mouse.py` to assign buttons interactively: `python map_mouse.py`,
+  press the button for mute then the one for unmute, and it writes them into
+  `config.json`.
 
 On startup it creates **`PHONE_URL.txt`** next to the script with an address
 like `http://192.168.1.23:8600`. Open that on your phone's browser (same Wi-Fi

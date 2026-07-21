@@ -30,6 +30,8 @@ import logging
 import tempfile
 import threading
 import subprocess
+import ctypes
+from ctypes import wintypes
 from urllib.parse import urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1275,62 +1277,132 @@ KEYS = KeyControl()
 # --------------------------- mouse mute control ---------------------------- #
 
 class MouseControl:
-    """Optional: bind two mouse buttons to mute / unmute audio-to-model.
+    """Bind two mouse buttons to mute / unmute audio-to-model, and BLOCK those
+    buttons' normal action (e.g. browser back/forward) while enabled - via a
+    low-level WH_MOUSE_LL hook. When disabled, the hook is removed and the
+    buttons behave completely normally. Windows-only (ctypes).
 
-    When enabled, the configured buttons trigger mute/unmute. When disabled,
-    the hooks are removed so the buttons do their normal thing. Needs the
-    optional `mouse` package (pip install mouse). Side buttons x / x2 are the
-    best choice since their normal action (back/forward) rarely matters.
+    Note: to also block the buttons inside an app running *as administrator*,
+    Voice Answer itself must run as administrator (Windows UIPI).
     """
 
+    WH_MOUSE_LL = 14
+    WM_QUIT = 0x0012
+    # window message -> (button name, is_down). 0x020B/0x020C are the X
+    # (side) buttons; which one is decided from the high word of mouseData.
+    _MSG = {
+        0x0201: ("left", True),   0x0202: ("left", False),
+        0x0204: ("right", True),  0x0205: ("right", False),
+        0x0207: ("middle", True), 0x0208: ("middle", False),
+        0x020B: ("x?", True),     0x020C: ("x?", False),
+    }
+
+    class _MSLL(ctypes.Structure):
+        _fields_ = [("pt", wintypes.POINT),
+                    ("mouseData", wintypes.DWORD),
+                    ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.c_void_p)]
+
     def __init__(self):
-        self.ms = None
         self.enabled = False
+        self._hook = None
+        self._thread = None
+        self._thread_id = None
+        self._cfunc = None       # keep a ref so the callback isn't GC'd
+        self._ready = None
+        try:
+            self._u32 = ctypes.windll.user32
+            self._k32 = ctypes.windll.kernel32
+        except AttributeError:   # non-Windows
+            self._u32 = self._k32 = None
 
     def available(self):
-        try:
-            import mouse  # noqa: F401
-            return True
-        except ImportError:
-            return False
+        return sys.platform == "win32" and self._u32 is not None
+
+    def _btn(self, msg, mouse_data):
+        info = self._MSG.get(msg)
+        if not info:
+            return None, None
+        name, is_down = info
+        if name == "x?":
+            xb = (mouse_data >> 16) & 0xFFFF
+            name = "x" if xb == 1 else ("x2" if xb == 2 else None)
+        return name, is_down
 
     def enable(self):
         if self.enabled:
             return True
-        try:
-            import mouse
-        except ImportError:
-            log.error("mouse package missing; run: pip install mouse")
+        if not self.available():
             return False
-        self.ms = mouse
-        try:
-            mouse.on_button(self._mute, buttons=(MOUSE_MUTE_BTN,),
-                            types=("down",))
-            mouse.on_button(self._unmute, buttons=(MOUSE_UNMUTE_BTN,),
-                            types=("down",))
-        except Exception:  # noqa: BLE001
-            log.exception("could not hook mouse buttons")
-            return False
+        self._ready = threading.Event()
         self.enabled = True
-        log.info("mouse control ON: mute=%s unmute=%s",
-                 MOUSE_MUTE_BTN, MOUSE_UNMUTE_BTN)
-        return True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        self._ready.wait(2.0)    # wait for the hook to actually install
+        return self.enabled
 
     def disable(self):
         if not self.enabled:
             return
+        self.enabled = False
+        if self._thread_id:
+            self._u32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
+        self._thread_id = None
+
+    def _run(self):
+        CMPFUNC = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int,
+                                   wintypes.WPARAM, wintypes.LPARAM)
+        self._cfunc = CMPFUNC(self._proc)
+        self._u32.SetWindowsHookExW.restype = wintypes.HHOOK
+        self._u32.SetWindowsHookExW.argtypes = [ctypes.c_int, CMPFUNC,
+                                                wintypes.HINSTANCE,
+                                                wintypes.DWORD]
+        self._u32.CallNextHookEx.restype = ctypes.c_ssize_t
+        self._u32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int,
+                                             wintypes.WPARAM, wintypes.LPARAM]
+        # hMod = NULL is valid for a low-level hook whose proc lives in this
+        # process; it also sidesteps the 64-bit GetModuleHandle truncation.
+        self._hook = self._u32.SetWindowsHookExW(self.WH_MOUSE_LL,
+                                                 self._cfunc, 0, 0)
+        if not self._hook:
+            log.error("mouse hook install failed")
+            self.enabled = False
+            if self._ready:
+                self._ready.set()
+            return
+        self._thread_id = self._k32.GetCurrentThreadId()
+        log.info("mouse control ON (blocking): mute=%s unmute=%s",
+                 MOUSE_MUTE_BTN, MOUSE_UNMUTE_BTN)
+        if self._ready:
+            self._ready.set()
+        msg = wintypes.MSG()
+        while self.enabled:
+            r = self._u32.GetMessageW(ctypes.byref(msg), 0, 0, 0)
+            if r in (0, -1):
+                break
+            self._u32.TranslateMessage(ctypes.byref(msg))
+            self._u32.DispatchMessageW(ctypes.byref(msg))
         try:
-            self.ms.unhook_all()
+            self._u32.UnhookWindowsHookEx(self._hook)
         except Exception:  # noqa: BLE001
             pass
-        self.enabled = False
+        self._hook = None
         log.info("mouse control OFF")
 
-    def _mute(self):
-        CONTROLLER.set_muted(True)
-
-    def _unmute(self):
-        CONTROLLER.set_muted(False)
+    def _proc(self, nCode, wParam, lParam):
+        if nCode == 0 and self.enabled:
+            data = ctypes.cast(ctypes.c_void_p(lParam),
+                               ctypes.POINTER(self._MSLL)).contents.mouseData
+            name, is_down = self._btn(wParam, data)
+            if name and name in (MOUSE_MUTE_BTN, MOUSE_UNMUTE_BTN):
+                if is_down:
+                    try:
+                        CONTROLLER.set_muted(name == MOUSE_MUTE_BTN)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return 1  # block the button's normal action (down and up)
+        return self._u32.CallNextHookEx(0, nCode, wParam, lParam)
 
 
 MOUSE = MouseControl()
@@ -1778,17 +1850,19 @@ class ControlWindow:
         if want and not CONTROLLER.mouse_control:
             messagebox.showwarning(
                 "Mouse control",
-                "The 'mouse' package isn't installed.\n\n"
-                "Install it, then restart:\n    pip install mouse")
+                "Couldn't enable mouse control (mouse hook failed).\n\n"
+                "Try restarting the app.")
         elif CONTROLLER.mouse_control:
             messagebox.showinfo(
                 "Mouse control",
-                f"Mouse mute is ON.\n\n"
+                f"Mouse mute is ON - these buttons now mute/unmute and their "
+                f"normal action is blocked while this is on:\n\n"
                 f"Mute button:   {MOUSE_MUTE_BTN}\n"
                 f"Unmute button: {MOUSE_UNMUTE_BTN}\n\n"
-                f"Change these in config.json (mouse_mute_button / "
-                f"mouse_unmute_button). Button names: left, right, middle, "
-                f"x, x2.")
+                f"Change them in config.json (mouse_mute_button / "
+                f"mouse_unmute_button). Names: left, right, middle, x, x2.\n\n"
+                f"To also block them inside apps run as administrator, start "
+                f"Voice Answer as administrator too.")
 
     def _check_clicked(self):
         self.status.config(text="checking connections...")

@@ -422,6 +422,30 @@ class TestMute(unittest.TestCase):
         self.assertIn("mouse_control", s)
 
 
+class TestMouseDecoder(unittest.TestCase):
+    """The low-level hook decodes window messages to button names."""
+
+    def setUp(self):
+        self.mc = va.MOUSE
+
+    def test_side_buttons(self):
+        self.assertEqual(self.mc._btn(0x020B, 0x00010000), ("x", True))
+        self.assertEqual(self.mc._btn(0x020C, 0x00020000), ("x2", False))
+
+    def test_primary_buttons(self):
+        self.assertEqual(self.mc._btn(0x0201, 0), ("left", True))
+        self.assertEqual(self.mc._btn(0x0205, 0), ("right", False))
+        self.assertEqual(self.mc._btn(0x0207, 0), ("middle", True))
+
+    def test_non_button_ignored(self):
+        self.assertEqual(self.mc._btn(0x020A, 0), (None, None))  # wheel
+        self.assertEqual(self.mc._btn(0x0200, 0), (None, None))  # move
+
+    def test_available_on_windows(self):
+        import sys
+        self.assertEqual(self.mc.available(), sys.platform == "win32")
+
+
 class TestWebEndpoints(unittest.TestCase):
     def setUp(self):
         self.srv, self.url = serve(va.Handler)
