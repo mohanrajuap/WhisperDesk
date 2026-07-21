@@ -322,6 +322,12 @@ If you switch output devices (e.g. plug in a headset) while live mode is on,
 it detects the change within a few seconds and reconnects to the new device
 automatically.
 
+Both live mode and voice recording retry automatically on the intermittent
+Windows `-9999 "Unanticipated host error"` (a WASAPI glitch that happens after
+device switches or sleep/wake) — a fresh audio connection usually clears it. If
+it still fails after a few tries, make sure sound is playing on your default
+output device and try again.
+
 Note: on a CPU-only laptop, live mode processes one utterance at a time, so
 answers can lag behind fast talkers — it keeps only the most recent pending
 utterance to avoid piling up. Bluetooth-output capture limits still apply.

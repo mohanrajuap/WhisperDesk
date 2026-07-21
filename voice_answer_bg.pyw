@@ -347,7 +347,7 @@ class AudioRecorder:
     def device_name(self):
         return self._device["name"]
 
-    def start(self):
+    def start(self, attempts=3):
         if self._recording:
             return
         # Re-select current default output so switching devices needs no restart.
@@ -357,19 +357,40 @@ class AudioRecorder:
         except Exception:  # noqa: BLE001
             log.exception("could not re-select loopback device")
         self._frames = []
-        self._recording = True
         self._channels = int(self._device["maxInputChannels"])
         self._rate = int(self._device["defaultSampleRate"])
-        self._stream = self._pa.open(
-            format=pyaudio.paInt16,
-            channels=self._channels,
-            rate=self._rate,
-            frames_per_buffer=1024,
-            input=True,
-            input_device_index=self._device["index"],
-            stream_callback=self._callback,
-        )
-        self._stream.start_stream()
+        # Retry on the intermittent WASAPI -9999 'Unanticipated host error';
+        # recreating PyAudio usually clears it.
+        last_err = None
+        for i in range(attempts):
+            try:
+                self._stream = self._pa.open(
+                    format=pyaudio.paInt16,
+                    channels=self._channels,
+                    rate=self._rate,
+                    frames_per_buffer=1024,
+                    input=True,
+                    input_device_index=self._device["index"],
+                    stream_callback=self._callback,
+                )
+                self._stream.start_stream()
+                self._recording = True
+                return
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                log.warning("audio open attempt %d/%d failed: %s",
+                            i + 1, attempts, e)
+                try:
+                    self._pa.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.4)
+                self._pa = pyaudio.PyAudio()
+                try:
+                    self._device = self._get_loopback_device()
+                except Exception:  # noqa: BLE001
+                    pass
+        raise last_err if last_err else RuntimeError("audio open failed")
 
     def _callback(self, in_data, frame_count, time_info, status):
         if self._recording:
@@ -935,20 +956,36 @@ class LiveEngine:
         self._last_dev_check = 0.0
         self._q = queue.Queue()
 
-    def _open(self):
-        """(Re)open the loopback stream on the current default output."""
-        self._pa = pyaudio.PyAudio()
-        dev = find_loopback_device(self._pa)
-        self._dev_name = dev["name"]
-        self._channels = int(dev["maxInputChannels"])
-        self._rate = int(dev["defaultSampleRate"])
-        self._stream = self._pa.open(
-            format=pyaudio.paInt16, channels=self._channels,
-            rate=self._rate, frames_per_buffer=1024, input=True,
-            input_device_index=dev["index"], stream_callback=self._cb)
-        self._stream.start_stream()
-        log.info("live capturing from: %s (%dch %dHz)", self._dev_name,
-                 self._channels, self._rate)
+    def _open(self, attempts=3):
+        """(Re)open the loopback stream on the current default output.
+
+        Retries a few times because WASAPI intermittently fails to open with
+        -9999 'Unanticipated host error'; a fresh PyAudio instance usually
+        clears it.
+        """
+        last_err = None
+        for i in range(attempts):
+            try:
+                self._pa = pyaudio.PyAudio()
+                dev = find_loopback_device(self._pa)
+                self._dev_name = dev["name"]
+                self._channels = int(dev["maxInputChannels"])
+                self._rate = int(dev["defaultSampleRate"])
+                self._stream = self._pa.open(
+                    format=pyaudio.paInt16, channels=self._channels,
+                    rate=self._rate, frames_per_buffer=1024, input=True,
+                    input_device_index=dev["index"], stream_callback=self._cb)
+                self._stream.start_stream()
+                log.info("live capturing from: %s (%dch %dHz)", self._dev_name,
+                         self._channels, self._rate)
+                return
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                log.warning("live open attempt %d/%d failed: %s",
+                            i + 1, attempts, e)
+                self._close_stream()
+                time.sleep(0.4)
+        raise last_err if last_err else RuntimeError("live open failed")
 
     def _close_stream(self):
         try:
@@ -985,7 +1022,10 @@ class LiveEngine:
             self.active = False
             self._close_stream()
             STATE.update(mode="idle", status="idle",
-                         answer=f"Live mode could not start: {e}")
+                         answer="Live mode could not start - the audio device "
+                         "is busy or was just changed. Make sure sound is "
+                         "playing on your default output device, then try "
+                         f"again. ({e})")
             return
         threading.Thread(target=self._run, daemon=True).start()
         CONTROLLER.mode = "live"

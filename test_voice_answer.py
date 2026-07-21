@@ -482,6 +482,64 @@ class TestSingleButtonClick(unittest.TestCase):
         self.assertIsNone(mc._pending_timer)
 
 
+class TestLiveOpenRetry(unittest.TestCase):
+    """Live-mode audio open retries past an intermittent -9999 host error."""
+
+    def test_open_retries_then_succeeds(self):
+        import unittest.mock as mock
+        le = va.LiveEngine()
+        n = {"c": 0}
+
+        class FakeStream:
+            def start_stream(self):
+                pass
+
+            def stop_stream(self):
+                pass
+
+            def close(self):
+                pass
+
+        class FakePA:
+            def open(self, **k):
+                n["c"] += 1
+                if n["c"] < 2:  # fail once, then succeed
+                    raise OSError("[Errno -9999] Unanticipated host error")
+                return FakeStream()
+
+            def terminate(self):
+                pass
+
+        dev = {"name": "dev", "maxInputChannels": 2,
+               "defaultSampleRate": 48000, "index": 0}
+        with mock.patch.object(va, "pyaudio", mock.Mock(PyAudio=FakePA,
+                                                        paInt16=8)), \
+                mock.patch.object(va, "find_loopback_device", lambda pa: dev):
+            le._open(attempts=3)
+        self.assertEqual(n["c"], 2)          # retried once, then opened
+        self.assertIsNotNone(le._stream)
+        le._close_stream()
+
+    def test_open_gives_up_after_attempts(self):
+        import unittest.mock as mock
+        le = va.LiveEngine()
+
+        class FakePA:
+            def open(self, **k):
+                raise OSError("[Errno -9999] Unanticipated host error")
+
+            def terminate(self):
+                pass
+
+        dev = {"name": "dev", "maxInputChannels": 2,
+               "defaultSampleRate": 48000, "index": 0}
+        with mock.patch.object(va, "pyaudio", mock.Mock(PyAudio=FakePA,
+                                                        paInt16=8)), \
+                mock.patch.object(va, "find_loopback_device", lambda pa: dev):
+            with self.assertRaises(OSError):
+                le._open(attempts=2)
+
+
 class TestMouseDecoder(unittest.TestCase):
     """The low-level hook decodes window messages to button names."""
 
