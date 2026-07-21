@@ -955,6 +955,8 @@ class LiveEngine:
         self._dev_name = ""
         self._last_dev_check = 0.0
         self._q = queue.Queue()
+        self._open_done = None    # set when the worker finishes the open
+        self._open_result = None  # True on success, else the exception
 
     def _open(self, attempts=3):
         """(Re)open the loopback stream on the current default output.
@@ -1009,25 +1011,30 @@ class LiveEngine:
             return
         if not (CONTROLLER.ready and CONTROLLER.transcriber):
             return
-        try:
-            self._speech = []
-            self._silence_ms = 0.0
-            self._utt_ms = 0.0
-            self._have_speech = False
-            self._last_dev_check = time.time()
-            self.active = True
-            self._open()
-        except Exception as e:  # noqa: BLE001
-            log.exception("live start failed")
+        self._speech = []
+        self._silence_ms = 0.0
+        self._utt_ms = 0.0
+        self._have_speech = False
+        self._last_dev_check = time.time()
+        self._open_result = None
+        self._open_done = threading.Event()
+        self.active = True
+        # The worker thread opens and owns the audio stream. It must run on a
+        # thread with COM initialized (WASAPI requirement) - opening on the
+        # caller's thread fails with -9999 when started from the phone's HTTP
+        # worker thread (no COM). So the open happens inside _run().
+        threading.Thread(target=self._run, daemon=True).start()
+        self._open_done.wait(6.0)
+        if self._open_result is not True:
             self.active = False
-            self._close_stream()
+            e = self._open_result
+            log.error("live start failed: %s", e)
             STATE.update(mode="idle", status="idle",
                          answer="Live mode could not start - the audio device "
                          "is busy or was just changed. Make sure sound is "
                          "playing on your default output device, then try "
                          f"again. ({e})")
             return
-        threading.Thread(target=self._run, daemon=True).start()
         CONTROLLER.mode = "live"
         STATE.update(mode="live", status="idle", transcript="", capture="live",
                      answer="Live mode ON - listening continuously...")
@@ -1087,16 +1094,45 @@ class LiveEngine:
         return (in_data, pyaudio.paContinue)
 
     def _run(self):
-        while self.active:
+        # WASAPI needs COM initialized on the thread that opens the stream.
+        # This long-lived worker owns the stream for the whole live session,
+        # so it works regardless of what thread called start() (PC or phone).
+        com = False
+        try:
             try:
-                utter, ch, rate = self._q.get(timeout=0.3)
-            except queue.Empty:
-                self._maybe_reconnect()
-                continue
-            try:
-                self._process(utter, ch, rate)
+                ctypes.windll.ole32.CoInitializeEx(None, 0)
+                com = True
             except Exception:  # noqa: BLE001
-                log.exception("live process error")
+                pass
+            opened = False
+            try:
+                self._open()
+                self._open_result = True
+                opened = True
+            except Exception as e:  # noqa: BLE001
+                log.exception("live open failed")
+                self._open_result = e
+            if self._open_done:
+                self._open_done.set()
+            if not opened:
+                return
+            while self.active:
+                try:
+                    utter, ch, rate = self._q.get(timeout=0.3)
+                except queue.Empty:
+                    self._maybe_reconnect()
+                    continue
+                try:
+                    self._process(utter, ch, rate)
+                except Exception:  # noqa: BLE001
+                    log.exception("live process error")
+        finally:
+            self._close_stream()
+            if com:
+                try:
+                    ctypes.windll.ole32.CoUninitialize()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _maybe_reconnect(self):
         """Auto-recover when the output device changes or the stream stalls,
@@ -1173,7 +1209,8 @@ class LiveEngine:
         if not self.active:
             return
         self.active = False
-        self._close_stream()
+        # The worker thread owns the stream (its COM apartment) and closes it
+        # in its finally block; closing it from another thread is unsafe.
         if CONTROLLER.mode == "live":
             CONTROLLER.mode = "idle"
         STATE.update(mode="idle", status="idle", answer="Live mode OFF.")
