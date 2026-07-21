@@ -540,6 +540,29 @@ class TestLiveOpenRetry(unittest.TestCase):
                 le._open(attempts=2)
 
 
+class TestLiveComInit(unittest.TestCase):
+    """Regression: the live worker must initialize COM *before* opening the
+    audio stream, so starting from a no-COM thread (the phone's HTTP worker)
+    doesn't fail with WASAPI -9999. (This path wasn't covered before.)"""
+
+    def test_run_coinits_before_open(self):
+        import unittest.mock as mock
+        le = va.LiveEngine()
+        le._open_done = threading.Event()
+        le.active = False  # exit the processing loop right after the open
+        order = []
+        fake_ole = mock.Mock()
+        fake_ole.CoInitializeEx.side_effect = lambda a, b: order.append("coinit")
+        with mock.patch.object(le, "_open", lambda: order.append("open")), \
+                mock.patch.object(le, "_close_stream", lambda: None), \
+                mock.patch.object(va.ctypes, "windll",
+                                  mock.Mock(ole32=fake_ole)):
+            le._run()
+        self.assertEqual(order[:2], ["coinit", "open"])   # COM first
+        self.assertTrue(le._open_result)                  # open succeeded
+        self.assertTrue(fake_ole.CoUninitialize.called)   # cleaned up
+
+
 class TestMouseDecoder(unittest.TestCase):
     """The low-level hook decodes window messages to button names."""
 

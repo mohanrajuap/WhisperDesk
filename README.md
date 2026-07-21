@@ -1,5 +1,9 @@
 # Voice Answer — offline system-audio → local LLM
 
+> **New here? Read [GETTING_STARTED.md](GETTING_STARTED.md)** for a clean,
+> step-by-step install-and-use guide. This README is the full reference.
+
+
 A small Windows app. Press one key (from any app — Teams, Zoom, a browser) to
 start recording whatever your PC is playing, press it again to stop. The app
 transcribes the audio with a local Whisper model and asks a local LLM to answer

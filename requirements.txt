@@ -3,3 +3,4 @@ faster-whisper>=1.0.0
 requests>=2.31.0
 keyboard>=0.13.5
 mouse>=0.7.1
+numpy>=1.24
