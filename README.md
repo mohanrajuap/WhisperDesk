@@ -107,11 +107,20 @@ A small control window appears on the PC.
 Tick **"Mouse mute"** on the PC window (or `"mouse_control": true` in
 `config.json`) to control mute/unmute with mouse buttons:
 
-- One mouse button **mutes**, another **unmutes** — set which in `config.json`:
+Two ways to use it, set in `config.json`:
+
+- **Single-button mode** (`"mouse_single_button": true`) — one button does both:
+  a **single click mutes**, a **double-click unmutes** (using
+  `mouse_mute_button`). Tune the double-click window with
+  `mouse_double_click_ms` (default 450). Note: a single click mutes after that
+  window elapses (so it can tell a single click from a double).
+- **Two-button mode** (`"mouse_single_button": false`) — one button **mutes**,
+  another **unmutes**:
   ```json
   "mouse_control": false,
   "mouse_mute_button": "x",
-  "mouse_unmute_button": "x2"
+  "mouse_unmute_button": "x2",
+  "mouse_single_button": false
   ```
   Button names: `left`, `right`, `middle`, `x` (side-back), `x2` (side-forward).
   The side buttons (`x`/`x2`) are best — their normal back/forward action

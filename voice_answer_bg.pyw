@@ -178,6 +178,11 @@ DEFAULT_CONFIG = {
     "mouse_control": False,
     "mouse_mute_button": "x",
     "mouse_unmute_button": "x2",
+    # Single-button mode: use ONE button (mouse_mute_button) - a single click
+    # mutes, a double-click unmutes. When false, two separate buttons are used
+    # (mouse_mute_button / mouse_unmute_button).
+    "mouse_single_button": False,
+    "mouse_double_click_ms": 450,   # max gap between the two clicks of a double
 }
 
 
@@ -259,6 +264,8 @@ HISTORY_MAX = max(0, int(CFG.get("history_max", 20)))
 MOUSE_CONTROL_DEFAULT = bool(CFG.get("mouse_control", False))
 MOUSE_MUTE_BTN = str(CFG.get("mouse_mute_button", "x"))
 MOUSE_UNMUTE_BTN = str(CFG.get("mouse_unmute_button", "x2"))
+MOUSE_SINGLE_BUTTON = bool(CFG.get("mouse_single_button", False))
+MOUSE_DOUBLE_MS = int(CFG.get("mouse_double_click_ms", 450))
 
 VOICE_KEY = os.environ.get("VA_VOICE_KEY", CFG["voice_key"])
 TEXT_KEY = os.environ.get("VA_TEXT_KEY", CFG["text_key"])
@@ -1316,6 +1323,11 @@ class MouseControl:
         self._thread_id = None
         self._cfunc = None       # keep a ref so the callback isn't GC'd
         self._ready = None
+        # single-button (single-click = mute, double-click = unmute) state
+        self._click_lock = threading.Lock()
+        self._pending_timer = None
+        self._last_press = 0.0
+        self._double_ms = MOUSE_DOUBLE_MS / 1000.0
         try:
             self._u32 = ctypes.windll.user32
             self._k32 = ctypes.windll.kernel32
@@ -1351,9 +1363,47 @@ class MouseControl:
         if not self.enabled:
             return
         self.enabled = False
+        with self._click_lock:
+            if self._pending_timer is not None:
+                self._pending_timer.cancel()
+                self._pending_timer = None
         if self._thread_id:
             self._u32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
         self._thread_id = None
+
+    def _click(self):
+        """Single-button mode: one click mutes, a quick double-click unmutes.
+
+        A press schedules a 'mute' after the double-click window; a second
+        press inside that window cancels it and unmutes instead.
+        """
+        now = time.time()
+        with self._click_lock:
+            if (self._pending_timer is not None
+                    and now - self._last_press <= self._double_ms):
+                # Second click within the window -> double-click -> unmute.
+                self._pending_timer.cancel()
+                self._pending_timer = None
+                self._last_press = 0.0
+                fire = "unmute"
+            else:
+                # First click -> schedule a mute unless a second click follows.
+                if self._pending_timer is not None:
+                    self._pending_timer.cancel()
+                self._last_press = now
+                self._pending_timer = threading.Timer(self._double_ms,
+                                                      self._mute_fire)
+                self._pending_timer.daemon = True
+                self._pending_timer.start()
+                fire = None
+        if fire == "unmute":
+            CONTROLLER.set_muted(False)
+
+    def _mute_fire(self):
+        with self._click_lock:
+            self._pending_timer = None
+            self._last_press = 0.0
+        CONTROLLER.set_muted(True)
 
     def _run(self):
         CMPFUNC = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int,
@@ -1400,7 +1450,15 @@ class MouseControl:
             data = ctypes.cast(ctypes.c_void_p(lParam),
                                ctypes.POINTER(self._MSLL)).contents.mouseData
             name, is_down = self._btn(wParam, data)
-            if name and name in (MOUSE_MUTE_BTN, MOUSE_UNMUTE_BTN):
+            if MOUSE_SINGLE_BUTTON:
+                if name and name == MOUSE_MUTE_BTN:
+                    if is_down:
+                        try:
+                            self._click()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    return 1  # block the button's normal action
+            elif name and name in (MOUSE_MUTE_BTN, MOUSE_UNMUTE_BTN):
                 if is_down:
                     try:
                         CONTROLLER.set_muted(name == MOUSE_MUTE_BTN)
@@ -1858,16 +1916,20 @@ class ControlWindow:
                 "Couldn't enable mouse control (mouse hook failed).\n\n"
                 "Try restarting the app.")
         elif CONTROLLER.mouse_control:
+            if MOUSE_SINGLE_BUTTON:
+                detail = (f"Single-button mode on '{MOUSE_MUTE_BTN}':\n"
+                          f"   single click  =  mute\n"
+                          f"   double click  =  unmute")
+            else:
+                detail = (f"Mute button:   {MOUSE_MUTE_BTN}\n"
+                          f"Unmute button: {MOUSE_UNMUTE_BTN}")
             messagebox.showinfo(
                 "Mouse control",
-                f"Mouse mute is ON - these buttons now mute/unmute and their "
-                f"normal action is blocked while this is on:\n\n"
-                f"Mute button:   {MOUSE_MUTE_BTN}\n"
-                f"Unmute button: {MOUSE_UNMUTE_BTN}\n\n"
-                f"Change them in config.json (mouse_mute_button / "
-                f"mouse_unmute_button). Names: left, right, middle, x, x2.\n\n"
-                f"To also block them inside apps run as administrator, start "
-                f"Voice Answer as administrator too.")
+                "Mouse mute is ON - the button's normal action is blocked "
+                "while this is on.\n\n" + detail + "\n\n"
+                "Change these in config.json (names: left, right, middle, x, "
+                "x2). To also block inside apps run as administrator, start "
+                "Voice Answer as administrator too.")
 
     def _check_clicked(self):
         self.status.config(text="checking connections...")

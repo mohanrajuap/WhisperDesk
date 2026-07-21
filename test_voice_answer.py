@@ -453,6 +453,35 @@ class TestLiveMuteFlush(unittest.TestCase):
         self.assertEqual(le._speech, [])            # buffer cleared
 
 
+class TestSingleButtonClick(unittest.TestCase):
+    """Single-button mode: one click mutes, a quick double-click unmutes."""
+
+    def tearDown(self):
+        va.CONTROLLER.set_muted(False)
+
+    def test_double_click_unmutes(self):
+        mc = va.MouseControl()
+        mc._double_ms = 0.4
+        va.CONTROLLER.set_muted(True)
+        mc._click()                        # first press schedules a mute
+        self.assertIsNotNone(mc._pending_timer)
+        mc._click()                        # second press -> double -> unmute
+        self.assertFalse(va.CONTROLLER.muted)
+        self.assertIsNone(mc._pending_timer)
+
+    def test_single_click_mutes_when_timer_fires(self):
+        mc = va.MouseControl()
+        mc._double_ms = 0.4
+        va.CONTROLLER.set_muted(False)
+        mc._click()
+        t = mc._pending_timer
+        self.assertIsNotNone(t)
+        t.cancel()                         # stop the real timer, simulate fire
+        mc._mute_fire()
+        self.assertTrue(va.CONTROLLER.muted)
+        self.assertIsNone(mc._pending_timer)
+
+
 class TestMouseDecoder(unittest.TestCase):
     """The low-level hook decodes window messages to button names."""
 
