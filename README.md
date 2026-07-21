@@ -78,10 +78,10 @@ button *and* a global hotkey; the transcript and answer appear only on the phone
 (the phone page has no controls — it's display-only). It's a normal, visible
 process in Task Manager (not hidden from Windows).
 
-**Start it (easiest — like opening any app):** double-click the **"Voice
-Answer"** icon on your Desktop (created by `_make_shortcut.vbs`; re-run that
-script if you ever need to recreate it). You can also double-click
-**`Start Voice Answer.bat`** in this folder, or run it manually:
+**Start it (easiest — like opening any app):** double-click
+**`make_shortcut.vbs`** once to put a **"Voice Answer"** icon on your Desktop,
+then launch from that icon. You can also double-click **`Start Voice
+Answer.bat`** in this folder, or run it manually:
 ```
 pythonw voice_answer_bg.pyw
 ```

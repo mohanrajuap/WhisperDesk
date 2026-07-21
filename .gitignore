@@ -11,6 +11,3 @@ config.json
 
 # Local test scratch
 _test_silence.wav
-
-# Machine-specific shortcut helper (hardcoded paths)
-_make_shortcut.vbs
