@@ -1752,6 +1752,17 @@ PHONE_HTML = """<!doctype html>
   .hq{ font-size:12.5px; color:var(--muted); white-space:pre-wrap; word-wrap:break-word;
        margin-bottom:8px; padding-left:11px; border-left:2px solid var(--accent); }
   .ha{ font-size:15px; line-height:1.52; white-space:pre-wrap; word-wrap:break-word; }
+
+  /* Desktop: use the width - controls on the left, answer on the right. */
+  .layout{ display:block; }
+  @media (min-width:760px){
+    .wrap{ max-width:1080px; }
+    .layout{ display:grid; grid-template-columns:360px minmax(0,1fr);
+             gap:22px; align-items:start; }
+    .col-left{ position:sticky; top:82px; }
+    .col-right .qline{ margin-top:2px; }
+    #answer{ font-size:22px; min-height:120px; }
+  }
 </style></head>
 <body>
 <div class="wrap">
@@ -1760,41 +1771,46 @@ PHONE_HTML = """<!doctype html>
     <span id="badge" class="badge">idle</span>
   </header>
 
-  <section class="panel">
-    <div class="row">
-      <select id="role" onchange="setRole()"></select>
-      <select id="topic" onchange="setTopic()"></select>
+  <main class="layout">
+   <div class="col-left">
+    <section class="panel">
+      <div class="row">
+        <select id="role" onchange="setRole()"></select>
+        <select id="topic" onchange="setTopic()"></select>
+      </div>
+      <div class="row">
+        <select id="amode" onchange="setMode()"></select>
+        <select id="engine" onchange="setEngine()"></select>
+      </div>
+      <button id="reaskbtn" class="btn" onclick="reask()">Re-ask last question with this topic</button>
+      <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
+      <div class="row">
+        <button id="checkbtn" class="btn" onclick="checkConn()">Check connections</button>
+        <button id="mutebtn" class="btn" onclick="toggleMute()">Mute</button>
+      </div>
+    </section>
+   </div>
+   <div class="col-right">
+    <div id="transcript" class="qline">-</div>
+
+    <section class="answer-card">
+      <div class="head"><span class="lbl">Answer</span>
+        <button class="act" onclick="copyAnswer()">Copy</button></div>
+      <div id="answer">Waiting... use Right Ctrl (talk) or the keyboard on the PC.</div>
+    </section>
+
+    <details class="inputbox">
+      <summary>Capture details</summary>
+      <div id="capture">Nothing yet.</div>
+    </details>
+
+    <div class="hist-head" id="hlabel" style="display:none">
+      <span class="lbl">History</span>
+      <button class="act" onclick="clearHistory()">Clear</button>
     </div>
-    <div class="row">
-      <select id="amode" onchange="setMode()"></select>
-      <select id="engine" onchange="setEngine()"></select>
-    </div>
-    <button id="reaskbtn" class="btn" onclick="reask()">Re-ask last question with this topic</button>
-    <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
-    <div class="row">
-      <button id="checkbtn" class="btn" onclick="checkConn()">Check connections</button>
-      <button id="mutebtn" class="btn" onclick="toggleMute()">Mute</button>
-    </div>
-  </section>
-
-  <div id="transcript" class="qline">-</div>
-
-  <section class="answer-card">
-    <div class="head"><span class="lbl">Answer</span>
-      <button class="act" onclick="copyAnswer()">Copy</button></div>
-    <div id="answer">Waiting... use Right Ctrl (talk) or the keyboard on the PC.</div>
-  </section>
-
-  <details class="inputbox">
-    <summary>Capture details</summary>
-    <div id="capture">Nothing yet.</div>
-  </details>
-
-  <div class="hist-head" id="hlabel" style="display:none">
-    <span class="lbl">History</span>
-    <button class="act" onclick="clearHistory()">Clear</button>
-  </div>
-  <div id="history"></div>
+    <div id="history"></div>
+   </div>
+  </main>
 </div>
 <script>
 let last = -1;
