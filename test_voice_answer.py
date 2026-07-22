@@ -188,6 +188,45 @@ class TestPromptBuilding(unittest.TestCase):
         self.assertIn("typed", va.SYSTEM_PROMPT)
 
 
+class TestReask(unittest.TestCase):
+    """Re-ask resends the last question with the currently selected topic."""
+
+    def setUp(self):
+        self.srv, url = serve(FakeOllama)
+        self._url = va.OLLAMA_URL
+        self._topic = va.CONTROLLER.topic
+        self._engine = va.CONTROLLER.engine
+        va.OLLAMA_URL = url
+        va.CONTROLLER.engine = "offline"
+        va.CONTROLLER.context = []
+        va.CONTROLLER.busy = False
+
+    def tearDown(self):
+        va.OLLAMA_URL = self._url
+        va.CONTROLLER.set_topic(self._topic)
+        va.CONTROLLER.engine = self._engine
+        va.CONTROLLER.context = []
+        va.STATE.history = []
+
+    def test_reask_uses_new_topic_same_question(self):
+        # First ask under the wrong topic...
+        va.CONTROLLER.set_topic("General")
+        va.CONTROLLER._answer("find duplicate rows", "voice", source="voice")
+        self.assertEqual(va.CONTROLLER.last_question, "find duplicate rows")
+        # ...then switch topic and re-ask.
+        va.CONTROLLER.set_topic("SQL")
+        va.CONTROLLER.reask()
+        sent = FakeOllama.last_payload["messages"][-1]["content"]
+        self.assertIn("SQL and relational databases", sent)   # new topic applied
+        self.assertIn("find duplicate rows", sent)             # same question
+
+    def test_reask_without_prior_question_is_safe(self):
+        va.CONTROLLER.last_question = ""
+        va.CONTROLLER.reask()  # must not raise
+        self.assertIn("No previous question",
+                      va.STATE.snapshot()["answer"])
+
+
 class TestState(unittest.TestCase):
     def tearDown(self):
         va.STATE.history = []

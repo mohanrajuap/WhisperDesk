@@ -226,6 +226,11 @@ Add or edit topics in `config.json` under `"topics"` — each entry is
 to whichever should be selected at startup. An empty context (`""`, like
 "General") adds nothing.
 
+**Picked the wrong topic?** After an answer, change the **Topic** on the phone
+and tap **"Re-ask last question with this topic"** — it resends your most recent
+question to the model with the new topic (and current mode/engine), so you don't
+have to record or type it again.
+
 **Built-in programming-language topics:** Python, Java, JavaScript, TypeScript,
 C, C++, C#, Go, Rust, Ruby, PHP, Swift, Kotlin, HTML/CSS, React, Docker/DevOps,
 and Git — plus the original Unix / SQL / Shell / Programming topics. Picking one

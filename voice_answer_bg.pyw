@@ -217,15 +217,17 @@ OLLAMA_URL = os.environ.get("VA_OLLAMA_URL", CFG["ollama_url"])
 OLLAMA_MODEL = os.environ.get("VA_OLLAMA_MODEL", CFG["ollama_model"])
 
 SYSTEM_PROMPT = (
-    "You are a concise expert technical assistant. Lead with the answer - "
-    "no preamble, never restate the question. Use plain text only (no "
-    "markdown symbols like ** or ##); put commands, code or SQL on their "
-    "own lines. If a 'Topic context' line is present, answer strictly "
-    "within that topic. Questions marked as coming from speech recognition "
-    "may be slightly garbled or cut off: silently infer the most likely "
-    "intended question and answer it; only if it is truly unintelligible, "
-    "say briefly what you did understand and what is missing. Questions "
-    "marked as typed are exact - answer them as written."
+    "You are an expert technical assistant. Lead with the answer - no "
+    "preamble, and never restate the question. Use plain text only (no "
+    "markdown symbols like ** or ##); put any commands, code, or SQL on "
+    "their own lines. Be accurate: if you are unsure, or the answer depends "
+    "on specifics you were not given, say so briefly instead of inventing "
+    "facts. If a 'Topic context' line is present, answer strictly within "
+    "that topic. A question marked as coming from speech recognition may be "
+    "slightly garbled or cut off - infer the most likely intended question "
+    "and answer it; only if it is truly unintelligible, say briefly what you "
+    "understood and what is missing. A question marked as typed is exact - "
+    "answer it as written."
 )
 
 TOPICS = CFG.get("topics", {"General": ""})
@@ -350,6 +352,12 @@ class AudioRecorder:
     def start(self, attempts=3):
         if self._recording:
             return
+        # WASAPI needs COM on the opening thread; harmless if already set (this
+        # may be called from a keyboard/timer thread that has none).
+        try:
+            ctypes.windll.ole32.CoInitializeEx(None, 0)
+        except Exception:  # noqa: BLE001
+            pass
         # Re-select current default output so switching devices needs no restart.
         try:
             self._device = self._get_loopback_device()
@@ -357,13 +365,15 @@ class AudioRecorder:
         except Exception:  # noqa: BLE001
             log.exception("could not re-select loopback device")
         self._frames = []
-        self._channels = int(self._device["maxInputChannels"])
-        self._rate = int(self._device["defaultSampleRate"])
         # Retry on the intermittent WASAPI -9999 'Unanticipated host error';
         # recreating PyAudio usually clears it.
         last_err = None
         for i in range(attempts):
             try:
+                # Read channels/rate from the *current* device each attempt, in
+                # case the default output changed between retries.
+                self._channels = int(self._device["maxInputChannels"])
+                self._rate = int(self._device["defaultSampleRate"])
                 self._stream = self._pa.open(
                     format=pyaudio.paInt16,
                     channels=self._channels,
@@ -728,6 +738,8 @@ class Controller:
         self.context = []  # last (question, answer) pairs for follow-ups
         self.muted = False
         self.mouse_control = MOUSE_CONTROL_DEFAULT
+        self.last_question = ""    # for re-asking with a different topic
+        self.last_source = "voice"
 
     def set_engine(self, name):
         if name in ENGINE_NAMES:
@@ -899,6 +911,9 @@ class Controller:
     def answer_text(self, text):
         with self._lock:
             if self.busy:
+                # Don't silently drop the question - tell the user why.
+                STATE.update(answer="Still answering the previous question - "
+                             "please wait and send again.")
                 return
             self.busy = True
         self.mode = "idle"
@@ -916,10 +931,41 @@ class Controller:
         finally:
             self.busy = False
 
+    def reask(self):
+        """Re-send the last question to the model with the currently selected
+        topic/mode/engine - for when the wrong topic was set the first time."""
+        q = (self.last_question or "").strip()
+        if not q:
+            STATE.update(answer="No previous question to re-ask. Ask "
+                         "something first, then change the topic and re-ask.")
+            return
+        with self._lock:
+            if self.busy:
+                STATE.update(answer="Still answering the previous question - "
+                             "please wait.")
+                return
+            self.busy = True
+        self.mode = "idle"
+        STATE.update(status="processing", mode="idle")
+        log.info("re-ask (topic=%s mode=%s engine=%s)", self.topic,
+                 self.answer_mode, self.engine)
+        try:
+            self._answer(q, "re-ask", source=self.last_source)
+        except requests.exceptions.ConnectionError:
+            STATE.update(status="idle",
+                         answer="Could not reach Ollama. Is it running?")
+        except Exception as e:  # noqa: BLE001
+            log.exception("re-ask failed")
+            STATE.update(status="idle", answer=f"Error: {e}")
+        finally:
+            self.busy = False
+
     # ---- shared ----
     def _answer(self, text, capture_label, source="voice"):
         # `composed` (with topic/source scaffolding) goes to the LLM only;
         # the clean `text` is what the user sees and what history stores.
+        self.last_question = text
+        self.last_source = source
         composed = self.compose(text, source)
         STATE.update(capture=f"{capture_label}  |  {self.topic} / "
                      f"{self.answer_mode} / {self.engine}",
@@ -1183,6 +1229,8 @@ class LiveEngine:
         if not text:
             STATE.update(status="idle")
             return
+        CONTROLLER.last_question = text
+        CONTROLLER.last_source = "voice"
         composed = CONTROLLER.compose(text)
         STATE.update(status="processing", transcript=text,
                      answer="Thinking...",
@@ -1581,6 +1629,8 @@ PHONE_HTML = """<!doctype html>
   #mutebtn { flex:1; padding:7px 8px; border:0; border-radius:8px;
              font-size:13px; font-weight:600; color:#fff; background:#6b7280; }
   #mutebtn.muted { background:#e74c3c; }
+  #reaskbtn { flex:1; padding:7px 8px; border:0; border-radius:8px;
+              font-size:13px; font-weight:600; color:#fff; background:#8b5cf6; }
   .badge.muted { background:#e74c3c; color:#fff; }
   details.inputbox { margin:2px 14px 6px; font-size:12px; color:#7f858f; }
   details.inputbox summary { cursor:pointer; padding:4px 0; list-style:none; }
@@ -1613,6 +1663,9 @@ PHONE_HTML = """<!doctype html>
 <div class="controls">
   <select id="topic" onchange="setTopic()"></select>
   <select id="amode" onchange="setMode()"></select>
+</div>
+<div class="controls">
+  <button id="reaskbtn" onclick="reask()">Re-ask last question with this topic</button>
 </div>
 <div class="controls">
   <select id="engine" onchange="setEngine()"></select>
@@ -1717,6 +1770,11 @@ async function checkConn(){
 }
 async function toggleMute(){
   try{ await fetch('/mute', {method:'POST'}); }catch(e){}
+  poll();
+}
+async function reask(){
+  document.getElementById('answer').textContent = 'Re-asking with the selected topic...';
+  try{ await fetch('/reask', {method:'POST'}); }catch(e){}
   poll();
 }
 async function copyAnswer(){
@@ -1836,6 +1894,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"ok": ok,
                        "mouse_control": CONTROLLER.mouse_control}),
                        "application/json")
+        elif self.path.startswith("/reask"):
+            threading.Thread(target=CONTROLLER.reask, daemon=True).start()
+            self._send(200, json.dumps({"ok": True}), "application/json")
         else:
             self._send(404, "not found", "text/plain")
 
