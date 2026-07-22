@@ -1701,6 +1701,25 @@ PHONE_HTML = """<!doctype html>
   .badge.processing{ background:rgba(245,158,11,.15); color:#ffd082; border-color:rgba(245,158,11,.34); }
   .badge.muted{ background:rgba(239,68,68,.16); color:#ff8f8f; border-color:rgba(239,68,68,.34); }
 
+  /* Animated equalizer - runs while the app is hearing voice. */
+  .wave{ display:flex; align-items:center; gap:3px; height:22px; margin-left:14px;
+         opacity:0; transition:opacity .25s ease; }
+  .wave.on{ opacity:1; }
+  .wave span{ width:3px; height:5px; border-radius:2px;
+              background:linear-gradient(180deg,var(--accent),var(--accent2));
+              animation:eq .9s ease-in-out infinite; animation-play-state:paused; }
+  .wave.on span{ animation-play-state:running; }
+  .wave span:nth-child(1){ animation-duration:.70s; animation-delay:.00s; }
+  .wave span:nth-child(2){ animation-duration:1.0s; animation-delay:.20s; }
+  .wave span:nth-child(3){ animation-duration:.82s; animation-delay:.05s; }
+  .wave span:nth-child(4){ animation-duration:1.1s; animation-delay:.30s; }
+  .wave span:nth-child(5){ animation-duration:.75s; animation-delay:.12s; }
+  .wave span:nth-child(6){ animation-duration:.95s; animation-delay:.25s; }
+  .wave span:nth-child(7){ animation-duration:.86s; animation-delay:.08s; }
+  @keyframes eq{ 0%,100%{ height:5px; } 50%{ height:20px; } }
+  @media (prefers-reduced-motion: reduce){ .wave.on span{ animation:none;
+                                                          height:12px; } }
+
   .panel{ background:var(--surface); border:1px solid var(--border); border-radius:18px;
           padding:12px; display:flex; flex-direction:column; gap:9px;
           box-shadow:0 10px 34px rgba(0,0,0,.36); }
@@ -1768,6 +1787,7 @@ PHONE_HTML = """<!doctype html>
 <div class="wrap">
   <header>
     <span class="brand"><span class="logo"><svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="9" y="2.5" width="6" height="12" rx="3" fill="#fff"/><path d="M6 11a6 6 0 0 0 12 0" stroke="#fff" stroke-width="1.9" fill="none" stroke-linecap="round"/><path d="M12 17.5V21" stroke="#fff" stroke-width="1.9" stroke-linecap="round"/></svg></span>Voice Answer</span>
+    <div id="wave" class="wave"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
     <span id="badge" class="badge">idle</span>
   </header>
 
@@ -1957,6 +1977,10 @@ async function poll(){
     const b = document.getElementById('badge');
     if (s.muted){ b.textContent = 'MUTED'; b.className = 'badge muted'; }
     else { b.textContent = txt; b.className = 'badge ' + cls; }
+    // Equalizer animates while the app is hearing voice (recording / live).
+    const hearing = (s.mode === 'voice') ||
+                    (s.mode === 'live' && s.status !== 'processing');
+    document.getElementById('wave').classList.toggle('on', hearing);
     const mb = document.getElementById('mutebtn');
     mb.textContent = s.muted ? 'Unmute' : 'Mute';
     mb.classList.toggle('muted', s.muted);
