@@ -125,6 +125,39 @@ DEFAULT_CONFIG = {
                          "exact commands or Dockerfile/YAML where relevant.",
         "Git": "This is a Git version-control question. Give the exact git "
                "command(s) with a short explanation.",
+        "Kubernetes": "This is a Kubernetes question. Give exact kubectl "
+                      "commands or YAML manifests where relevant.",
+        "CI/CD": "This is a CI/CD pipeline question. Give concrete pipeline "
+                 "config (GitHub Actions, GitLab CI, Jenkins) where relevant.",
+        "Terraform": "This is a Terraform / infrastructure-as-code question. "
+                     "Give HCL configuration where relevant.",
+        "Ansible": "This is an Ansible question. Give playbook YAML where "
+                   "relevant.",
+        "Jenkins": "This is a Jenkins CI question. Give pipeline (Jenkinsfile) "
+                   "or job configuration where relevant.",
+        "AWS": "This is an AWS cloud question. Give exact CLI commands or "
+               "console steps where relevant.",
+        "Azure": "This is a Microsoft Azure question. Give exact CLI commands "
+                 "or portal steps where relevant.",
+        "Linux admin": "This is a Linux system administration question. Give "
+                       "exact commands and configuration.",
+        "SWIFT": "This is a question about the SWIFT financial messaging "
+                 "network. Answer in that context.",
+        "MT messages": "This is a question about SWIFT MT message types (e.g. "
+                       "MT103, MT202). Explain the fields and formats "
+                       "precisely.",
+    },
+    # Role groups the topics. Selecting a role filters the Topic dropdown.
+    "default_role": "Developer",
+    "roles": {
+        "Developer": ["General", "Programming", "Python", "Java",
+                      "JavaScript", "TypeScript", "C", "C++", "C#", "Go",
+                      "Rust", "Ruby", "PHP", "Swift", "Kotlin", "HTML/CSS",
+                      "React", "Git"],
+        "Support": ["General", "SQL", "SQL query", "Unix", "Unix commands",
+                    "Shell scripting", "SWIFT", "MT messages", "Docker/DevOps",
+                    "Kubernetes", "CI/CD", "Terraform", "Ansible", "Jenkins",
+                    "AWS", "Azure", "Linux admin", "Git"],
     },
     "default_answer_mode": "General",
     # Answer style, added to the system prompt.
@@ -235,6 +268,21 @@ TOPIC_NAMES = list(TOPICS.keys())
 DEFAULT_TOPIC = CFG.get("default_topic") or TOPIC_NAMES[0]
 if DEFAULT_TOPIC not in TOPICS:
     DEFAULT_TOPIC = TOPIC_NAMES[0]
+
+# Roles group the topics; selecting a role filters the Topic dropdown. Only
+# topics that actually exist are kept, so a typo in a role list is harmless.
+ROLES = {r: [t for t in tl if t in TOPICS]
+         for r, tl in (CFG.get("roles") or {}).items() if tl}
+ROLE_NAMES = list(ROLES.keys())
+if not ROLE_NAMES:
+    ROLES = {"All": TOPIC_NAMES}
+    ROLE_NAMES = ["All"]
+DEFAULT_ROLE = CFG.get("default_role") or ROLE_NAMES[0]
+if DEFAULT_ROLE not in ROLES:
+    DEFAULT_ROLE = ROLE_NAMES[0]
+if DEFAULT_TOPIC not in ROLES.get(DEFAULT_ROLE, []):
+    DEFAULT_TOPIC = (ROLES[DEFAULT_ROLE][0] if ROLES.get(DEFAULT_ROLE)
+                     else DEFAULT_TOPIC)
 
 ANSWER_MODES = CFG.get("answer_modes", {"General": ""})
 ANSWER_MODE_NAMES = list(ANSWER_MODES.keys())
@@ -665,6 +713,7 @@ class State:
         self.version = 0
         self.mode = "idle"        # idle | voice | text
         self.status = "idle"      # idle | recording | processing
+        self.role = DEFAULT_ROLE
         self.topic = DEFAULT_TOPIC
         self.answer_mode = DEFAULT_ANSWER_MODE
         self.engine = DEFAULT_ENGINE
@@ -698,8 +747,10 @@ class State:
         with self._lock:
             return {
                 "version": self.version, "mode": self.mode,
-                "status": self.status, "topic": self.topic,
-                "topics": TOPIC_NAMES, "answer_mode": self.answer_mode,
+                "status": self.status, "role": self.role,
+                "roles": ROLE_NAMES, "topic": self.topic,
+                "topics": ROLES.get(self.role, TOPIC_NAMES),
+                "answer_mode": self.answer_mode,
                 "answer_modes": ANSWER_MODE_NAMES, "engine": self.engine,
                 "engines": ENGINE_NAMES, "capture": self.capture,
                 "transcript": self.transcript, "answer": self.answer,
@@ -732,6 +783,7 @@ class Controller:
         self.recording = False
         self.busy = False
         self.mode = "idle"
+        self.role = DEFAULT_ROLE
         self.topic = DEFAULT_TOPIC
         self.answer_mode = DEFAULT_ANSWER_MODE
         self.engine = DEFAULT_ENGINE
@@ -774,6 +826,17 @@ class Controller:
         if CONTEXT_TURNS and a:
             self.context.append((q, a))
             del self.context[:-CONTEXT_TURNS]
+
+    def set_role(self, name):
+        if name in ROLES:
+            self.role = name
+            topics = ROLES[name]
+            # Keep the current topic if it still belongs to this role,
+            # otherwise fall back to the role's first topic.
+            if self.topic not in topics and topics:
+                self.topic = topics[0]
+            STATE.update(role=name, topic=self.topic)
+            log.info("role set: %s (topic=%s)", name, self.topic)
 
     def set_topic(self, name):
         if name in TOPICS:
@@ -1699,14 +1762,15 @@ PHONE_HTML = """<!doctype html>
 
   <section class="panel">
     <div class="row">
+      <select id="role" onchange="setRole()"></select>
       <select id="topic" onchange="setTopic()"></select>
+    </div>
+    <div class="row">
       <select id="amode" onchange="setMode()"></select>
+      <select id="engine" onchange="setEngine()"></select>
     </div>
     <button id="reaskbtn" class="btn" onclick="reask()">Re-ask last question with this topic</button>
-    <div class="row">
-      <select id="engine" onchange="setEngine()"></select>
-      <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
-    </div>
+    <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
     <div class="row">
       <button id="checkbtn" class="btn" onclick="checkConn()">Check connections</button>
       <button id="mutebtn" class="btn" onclick="toggleMute()">Mute</button>
@@ -1734,7 +1798,8 @@ PHONE_HTML = """<!doctype html>
 </div>
 <script>
 let last = -1;
-let topicsBuilt = false;
+let rolesBuilt = false;
+let builtTopics = '';
 let modesBuilt = false;
 let enginesBuilt = false;
 function labelFor(s){
@@ -1746,15 +1811,34 @@ function labelFor(s){
   if (s.status === 'processing') return ['processing','processing'];
   return ['idle',''];
 }
+function syncRoles(s){
+  const sel = document.getElementById('role');
+  if (!rolesBuilt && s.roles && s.roles.length){
+    sel.innerHTML = '';
+    s.roles.forEach(t => {
+      const o = document.createElement('option');
+      o.value = t; o.textContent = t; sel.appendChild(o);
+    });
+    rolesBuilt = true;
+  }
+  if (document.activeElement !== sel && s.role) sel.value = s.role;
+}
+async function setRole(){
+  const sel = document.getElementById('role');
+  try{ await fetch('/role?name=' + encodeURIComponent(sel.value),
+                   {method:'POST'}); }catch(e){}
+  poll();
+}
 function syncTopics(s){
   const sel = document.getElementById('topic');
-  if (!topicsBuilt && s.topics && s.topics.length){
+  const sig = (s.topics || []).join('|');
+  if (sig && sig !== builtTopics){   // rebuild when the role changes the list
     sel.innerHTML = '';
     s.topics.forEach(t => {
       const o = document.createElement('option');
       o.value = t; o.textContent = t; sel.appendChild(o);
     });
-    topicsBuilt = true;
+    builtTopics = sig;
   }
   if (document.activeElement !== sel && s.topic) sel.value = s.topic;
 }
@@ -1860,6 +1944,7 @@ async function poll(){
     const mb = document.getElementById('mutebtn');
     mb.textContent = s.muted ? 'Unmute' : 'Mute';
     mb.classList.toggle('muted', s.muted);
+    syncRoles(s);
     syncTopics(s);
     syncModes(s);
     syncEngine(s);
@@ -1903,7 +1988,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         q = parse_qs(urlparse(self.path).query)
         name = (q.get("name") or [""])[0]
-        if self.path.startswith("/topic"):
+        if self.path.startswith("/role"):
+            CONTROLLER.set_role(name)
+            self._send(200, json.dumps({"ok": True, "role": CONTROLLER.role,
+                       "topic": CONTROLLER.topic}), "application/json")
+        elif self.path.startswith("/topic"):
             CONTROLLER.set_topic(name)
             self._send(200, json.dumps({"ok": True, "topic": CONTROLLER.topic}),
                        "application/json")
@@ -2011,7 +2100,7 @@ class ControlWindow:
     def __init__(self, phone_url):
         self.root = tk.Tk()
         self.root.title("Voice Answer")
-        self.root.geometry("330x545")
+        self.root.geometry("330x580")
         self.root.attributes("-topmost", True)
         self.root.resizable(False, False)
         self.root.configure(bg=UI_BG)
@@ -2025,11 +2114,15 @@ class ControlWindow:
                                    fg=UI_MUTED, font=("Segoe UI", 16, "bold"))
         self.mode_label.pack(pady=(6, 10))
 
+        self.role_var = tk.StringVar(value=CONTROLLER.role)
         self.topic_var = tk.StringVar(value=CONTROLLER.topic)
         self.amode_var = tk.StringVar(value=CONTROLLER.answer_mode)
         self.engine_var = tk.StringVar(value=CONTROLLER.engine)
-        self._opt_row("Topic", self.topic_var, TOPIC_NAMES,
-                      CONTROLLER.set_topic)
+        self._opt_row("Role", self.role_var, ROLE_NAMES, CONTROLLER.set_role)
+        self.topic_om = self._opt_row(
+            "Topic", self.topic_var,
+            ROLES.get(CONTROLLER.role, TOPIC_NAMES), CONTROLLER.set_topic)
+        self._built_topics = "|".join(ROLES.get(CONTROLLER.role, TOPIC_NAMES))
         self._opt_row("Mode", self.amode_var, ANSWER_MODE_NAMES,
                       CONTROLLER.set_answer_mode)
         self._opt_row("Engine", self.engine_var, ENGINE_NAMES,
@@ -2104,6 +2197,16 @@ class ControlWindow:
         om["menu"].config(bg=UI_SURFACE, fg=UI_TEXT, activebackground=UI_ACCENT,
                           activeforeground="white", bd=0)
         om.pack(side="left", fill="x", expand=True)
+        return om
+
+    def _rebuild_topic_menu(self, topics):
+        """Repopulate the Topic dropdown when the role changes its list."""
+        menu = self.topic_om["menu"]
+        menu.delete(0, "end")
+        for t in topics:
+            menu.add_command(
+                label=t, command=lambda v=t: (self.topic_var.set(v),
+                                              CONTROLLER.set_topic(v)))
 
     def enable(self):
         CONTROLLER.ready = True
@@ -2203,6 +2306,15 @@ class ControlWindow:
             activebackground=UI_RED if muted else UI_SURFACE)
         if self.mouse_var.get() != snap.get("mouse_control", False):
             self.mouse_var.set(snap.get("mouse_control", False))
+        # A role change (possibly from the phone) rebuilds the Topic dropdown.
+        role = snap.get("role")
+        if role and self.role_var.get() != role:
+            self.role_var.set(role)
+        topics = snap.get("topics") or TOPIC_NAMES
+        sig = "|".join(topics)
+        if sig != self._built_topics:
+            self._rebuild_topic_menu(topics)
+            self._built_topics = sig
         # Keep the PC dropdowns in sync if changed on the phone.
         if self.topic_var.get() != snap["topic"]:
             self.topic_var.set(snap["topic"])

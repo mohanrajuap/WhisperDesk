@@ -188,6 +188,42 @@ class TestPromptBuilding(unittest.TestCase):
         self.assertIn("typed", va.SYSTEM_PROMPT)
 
 
+class TestRoles(unittest.TestCase):
+    """Role selection filters the Topic list and keeps a valid topic."""
+
+    def tearDown(self):
+        va.CONTROLLER.set_role(va.DEFAULT_ROLE)
+
+    def test_roles_exist(self):
+        self.assertIn("Developer", va.ROLES)
+        self.assertIn("Support", va.ROLES)
+
+    def test_role_filters_topics_in_snapshot(self):
+        va.CONTROLLER.set_role("Support")
+        snap = va.STATE.snapshot()
+        self.assertEqual(snap["role"], "Support")
+        self.assertIn("SWIFT", snap["topics"])
+        self.assertIn("Kubernetes", snap["topics"])
+        self.assertNotIn("Python", snap["topics"])  # a Developer-only topic
+
+    def test_role_switch_resets_invalid_topic(self):
+        va.CONTROLLER.set_role("Developer")
+        va.CONTROLLER.set_topic("Python")
+        va.CONTROLLER.set_role("Support")   # Python not in Support
+        self.assertIn(va.CONTROLLER.topic, va.ROLES["Support"])
+
+    def test_role_switch_keeps_shared_topic(self):
+        va.CONTROLLER.set_role("Developer")
+        va.CONTROLLER.set_topic("Git")      # Git is in both roles
+        va.CONTROLLER.set_role("Support")
+        self.assertEqual(va.CONTROLLER.topic, "Git")
+
+    def test_devops_topics_present(self):
+        for t in ("Kubernetes", "Terraform", "Ansible", "Jenkins", "AWS",
+                  "Azure", "CI/CD"):
+            self.assertIn(t, va.TOPICS, t)
+
+
 class TestReask(unittest.TestCase):
     """Re-ask resends the last question with the currently selected topic."""
 

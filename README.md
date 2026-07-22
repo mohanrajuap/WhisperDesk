@@ -237,6 +237,24 @@ and Git — plus the original Unix / SQL / Shell / Programming topics. Picking o
 tells the model to answer in that language's idioms, and the matching keywords
 are also in `whisper_vocab` so the language names transcribe correctly.
 
+**DevOps / support topics:** Kubernetes, CI/CD, Terraform, Ansible, Jenkins,
+AWS, Azure, Linux admin, SWIFT and MT messages (SWIFT financial messaging) — in
+addition to Docker/DevOps and SQL/Unix/Shell.
+
+### Roles
+
+A **Role** dropdown groups the topics so the Topic list stays short and
+relevant:
+
+- **Developer** — the programming-language topics.
+- **Support** — SQL, Unix, Shell scripting, SWIFT / MT messages, Docker/DevOps,
+  Kubernetes, CI/CD, Terraform, Ansible, Jenkins, AWS, Azure, Linux admin, Git.
+
+Pick a role (PC or phone, kept in sync) and the **Topic** dropdown rebuilds to
+just that role's topics. Edit the groups in `config.json` under `"roles"` (each
+is `"Role name": ["Topic", ...]`) and set `"default_role"`. Any topic name that
+doesn't exist is ignored, so the lists are safe to edit.
+
 ### Mode (answer style)
 
 A second dropdown, **Mode**, controls *how* the model answers — independent of
