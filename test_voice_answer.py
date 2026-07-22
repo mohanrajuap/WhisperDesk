@@ -188,6 +188,50 @@ class TestPromptBuilding(unittest.TestCase):
         self.assertIn("typed", va.SYSTEM_PROMPT)
 
 
+class TestElaborate(unittest.TestCase):
+    """Follow-up buttons re-ask the last question asking for an example or a
+    fuller explanation."""
+
+    def setUp(self):
+        self.srv, url = serve(FakeOllama)
+        self._url = va.OLLAMA_URL
+        self._engine = va.CONTROLLER.engine
+        va.OLLAMA_URL = url
+        va.CONTROLLER.engine = "offline"
+        va.CONTROLLER.busy = False
+        va.CONTROLLER.last_question = "reverse a linked list"
+        va.CONTROLLER.last_source = "voice"
+
+    def tearDown(self):
+        va.OLLAMA_URL = self._url
+        va.CONTROLLER.engine = self._engine
+        va.STATE.history = []
+
+    def test_example_sends_question_plus_example_instruction(self):
+        va.CONTROLLER.elaborate("example")
+        sent = FakeOllama.last_payload["messages"][-1]["content"]
+        self.assertIn("reverse a linked list", sent)
+        self.assertIn("worked example", sent)
+        # the clean question (not the instruction) is what history keeps
+        self.assertEqual(va.CONTROLLER.last_question, "reverse a linked list")
+
+    def test_explain_sends_full_explanation_instruction(self):
+        va.CONTROLLER.elaborate("explain")
+        sent = FakeOllama.last_payload["messages"][-1]["content"]
+        self.assertIn("reverse a linked list", sent)
+        self.assertIn("full, detailed explanation", sent)
+
+    def test_unknown_kind_is_ignored(self):
+        FakeOllama.last_payload = None
+        va.CONTROLLER.elaborate("bogus")
+        self.assertIsNone(FakeOllama.last_payload)
+
+    def test_no_prior_question_is_safe(self):
+        va.CONTROLLER.last_question = ""
+        va.CONTROLLER.elaborate("example")  # must not raise
+        self.assertIn("No previous question", va.STATE.snapshot()["answer"])
+
+
 class TestRoles(unittest.TestCase):
     """Role selection filters the Topic list and keeps a valid topic."""
 

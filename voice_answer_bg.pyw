@@ -994,6 +994,45 @@ class Controller:
         finally:
             self.busy = False
 
+    def elaborate(self, kind):
+        """Re-ask the last question asking the model to expand: a worked
+        example, or a full detailed explanation."""
+        q = (self.last_question or "").strip()
+        instr = {
+            "example": "Now give a concrete, complete worked example for this "
+                       "- the actual code/commands and the expected output "
+                       "where relevant.",
+            "explain": "Now give a full, detailed explanation for this: the "
+                       "key concepts, how and why it works, and any important "
+                       "caveats. Do not just give an example.",
+        }.get(kind)
+        if not instr:
+            return
+        if not q:
+            STATE.update(answer="No previous question yet. Ask something "
+                         "first, then tap this.")
+            return
+        with self._lock:
+            if self.busy:
+                STATE.update(answer="Still answering the previous question - "
+                             "please wait.")
+                return
+            self.busy = True
+        self.mode = "idle"
+        STATE.update(status="processing", mode="idle")
+        log.info("elaborate=%s (topic=%s)", kind, self.topic)
+        try:
+            self._answer(q, "elaborate: " + kind, source=self.last_source,
+                         extra=instr)
+        except requests.exceptions.ConnectionError:
+            STATE.update(status="idle",
+                         answer="Could not reach Ollama. Is it running?")
+        except Exception as e:  # noqa: BLE001
+            log.exception("elaborate failed")
+            STATE.update(status="idle", answer=f"Error: {e}")
+        finally:
+            self.busy = False
+
     def reask(self):
         """Re-send the last question to the model with the currently selected
         topic/mode/engine - for when the wrong topic was set the first time."""
@@ -1024,12 +1063,15 @@ class Controller:
             self.busy = False
 
     # ---- shared ----
-    def _answer(self, text, capture_label, source="voice"):
+    def _answer(self, text, capture_label, source="voice", extra=""):
         # `composed` (with topic/source scaffolding) goes to the LLM only;
         # the clean `text` is what the user sees and what history stores.
+        # `extra` is an optional follow-up instruction (example / explain).
         self.last_question = text
         self.last_source = source
         composed = self.compose(text, source)
+        if extra:
+            composed = composed + "\n\n" + extra
         STATE.update(capture=f"{capture_label}  |  {self.topic} / "
                      f"{self.answer_mode} / {self.engine}",
                      transcript=text, answer="Thinking...")
@@ -1758,6 +1800,9 @@ PHONE_HTML = """<!doctype html>
   .act:active{ filter:brightness(1.15); }
   #answer{ padding:18px 16px 22px; font-size:20px; line-height:1.62;
            white-space:pre-wrap; word-wrap:break-word; min-height:64px; }
+  .followups{ margin-top:9px; }
+  .btn.f{ background:var(--surface2); color:var(--text);
+          border:1px solid var(--border2); }
 
   details.inputbox{ margin:14px 6px 0; font-size:12.5px; }
   details.inputbox summary{ cursor:pointer; padding:6px 0; list-style:none; color:var(--muted); }
@@ -1819,6 +1864,11 @@ PHONE_HTML = """<!doctype html>
         <button class="act" onclick="copyAnswer()">Copy</button></div>
       <div id="answer">Waiting... use Right Ctrl (talk) or the keyboard on the PC.</div>
     </section>
+
+    <div class="row followups">
+      <button class="btn f" onclick="elaborate('example')">Give example</button>
+      <button class="btn f" onclick="elaborate('explain')">Full explanation</button>
+    </div>
 
     <details class="inputbox">
       <summary>Capture details</summary>
@@ -1940,6 +1990,12 @@ async function toggleMute(){
 async function reask(){
   document.getElementById('answer').textContent = 'Re-asking with the selected topic...';
   try{ await fetch('/reask', {method:'POST'}); }catch(e){}
+  poll();
+}
+async function elaborate(kind){
+  document.getElementById('answer').textContent = (kind === 'example')
+    ? 'Getting a worked example...' : 'Getting a full explanation...';
+  try{ await fetch('/elaborate?name=' + kind, {method:'POST'}); }catch(e){}
   poll();
 }
 async function copyAnswer(){
@@ -2070,6 +2126,11 @@ class Handler(BaseHTTPRequestHandler):
                        "application/json")
         elif self.path.startswith("/reask"):
             threading.Thread(target=CONTROLLER.reask, daemon=True).start()
+            self._send(200, json.dumps({"ok": True}), "application/json")
+        elif self.path.startswith("/elaborate"):
+            kind = name
+            threading.Thread(target=lambda: CONTROLLER.elaborate(kind),
+                             daemon=True).start()
             self._send(200, json.dumps({"ok": True}), "application/json")
         else:
             self._send(404, "not found", "text/plain")
