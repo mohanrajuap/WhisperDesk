@@ -1604,90 +1604,134 @@ PHONE_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Voice Answer</title>
 <style>
-  :root { color-scheme: dark; }
-  body { margin:0; font-family:-apple-system,Segoe UI,Roboto,sans-serif;
-         background:#0f1115; color:#e8eaed; }
-  header { padding:8px 14px; background:#171a21; position:sticky; top:0;
-           display:flex; align-items:center; gap:10px; }
-  .title { font-weight:700; font-size:14px; }
-  .badge { margin-left:auto; font-size:12px; padding:3px 10px;
-           border-radius:999px; background:#2ecc71; color:#062; }
-  .badge.voice { background:#e74c3c; color:#fff; }
-  .badge.text { background:#3b82f6; color:#fff; }
-  .badge.processing { background:#b8860b; color:#fff; }
-  /* compact controls */
-  .controls { display:flex; gap:8px; padding:8px 14px 4px; }
-  select { flex:1; min-width:0; padding:7px 8px; background:#171a21;
-           color:#cfd3da; border:1px solid #262b36; border-radius:8px;
-           font-size:13px; }
-  #livebtn { flex:1; padding:7px 8px; border:0; border-radius:8px;
-             font-size:13px; font-weight:600; color:#fff; background:#3b82f6; }
-  #livebtn.on { background:#e74c3c; }
-  #checkbtn { flex:1; padding:7px 8px; border:1px solid #262b36;
-              border-radius:8px; font-size:13px; font-weight:600;
-              color:#cfd3da; background:#171a21; }
-  #mutebtn { flex:1; padding:7px 8px; border:0; border-radius:8px;
-             font-size:13px; font-weight:600; color:#fff; background:#6b7280; }
-  #mutebtn.muted { background:#e74c3c; }
-  #reaskbtn { flex:1; padding:7px 8px; border:0; border-radius:8px;
-              font-size:13px; font-weight:600; color:#fff; background:#8b5cf6; }
-  .badge.muted { background:#e74c3c; color:#fff; }
-  details.inputbox { margin:2px 14px 6px; font-size:12px; color:#7f858f; }
-  details.inputbox summary { cursor:pointer; padding:4px 0; list-style:none; }
-  details.inputbox summary::-webkit-details-marker { display:none; }
-  #capture { color:#6b7280; }
-  .qline { margin:3px 15px 2px; font-size:11px; line-height:1.35;
-           color:#8a8f98; white-space:pre-wrap; word-wrap:break-word; }
-  /* the star: answer */
-  .alabel { padding:6px 16px 0; font-size:12px; letter-spacing:.08em;
-            text-transform:uppercase; color:#8a8f98;
-            display:flex; align-items:center; gap:10px; }
-  .alabel .act { margin-left:auto; text-transform:none; letter-spacing:0;
-                 font-size:12px; color:#3b82f6; background:none; border:0;
-                 padding:2px 4px; cursor:pointer; }
-  #answer { margin:6px 12px 28px; background:#171a21; border:1px solid #2b3342;
-            border-radius:14px; padding:18px 16px; font-size:22px;
-            line-height:1.55; white-space:pre-wrap; word-wrap:break-word; }
-  .hitem { margin:0 12px 10px; background:#12151b; border:1px solid #232a36;
-           border-radius:10px; padding:10px 12px; }
-  .hq { font-size:12px; color:#8a8f98; white-space:pre-wrap;
-        word-wrap:break-word; margin-bottom:6px; }
-  .ha { font-size:15px; line-height:1.45; white-space:pre-wrap;
-        word-wrap:break-word; }
+  :root{
+    color-scheme: dark;
+    --bg:#0b0d12; --surface:#151a23; --surface2:#1b212c;
+    --border:rgba(255,255,255,.07); --border2:rgba(255,255,255,.12);
+    --text:#e8ebf2; --muted:#8b93a7; --faint:#606979;
+    --accent:#8b5cf6; --accent2:#6366f1;
+  }
+  *{ box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body{ margin:0; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+        color:var(--text); background:
+          radial-gradient(1100px 480px at 100% -8%, rgba(139,92,246,.16), transparent 60%),
+          radial-gradient(820px 460px at -10% 0%, rgba(59,130,246,.13), transparent 55%),
+          var(--bg); background-attachment:fixed; }
+  .wrap{ max-width:640px; margin:0 auto; padding:0 14px 44px; }
+  header{ position:sticky; top:0; z-index:5; display:flex; align-items:center; gap:10px;
+          padding:14px 4px 12px; margin-bottom:4px;
+          background:linear-gradient(var(--bg) 55%, rgba(11,13,18,.5) 90%, transparent);
+          backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); }
+  .brand{ display:flex; align-items:center; gap:10px; font-weight:800; font-size:17px;
+          letter-spacing:.2px; }
+  .brand .logo{ width:28px; height:28px; border-radius:9px;
+                background:linear-gradient(135deg,var(--accent2),var(--accent));
+                display:flex; align-items:center; justify-content:center;
+                box-shadow:0 5px 16px rgba(139,92,246,.45); }
+  .badge{ margin-left:auto; font-size:12px; font-weight:700; padding:6px 12px 6px 10px;
+          border-radius:999px; display:inline-flex; align-items:center; gap:7px;
+          background:rgba(34,197,94,.15); color:#7ee2a8; border:1px solid rgba(34,197,94,.32); }
+  .badge::before{ content:''; width:7px; height:7px; border-radius:50%; background:currentColor;
+                  box-shadow:0 0 9px currentColor; }
+  .badge.voice{ background:rgba(239,68,68,.16); color:#ff8f8f; border-color:rgba(239,68,68,.34); }
+  .badge.text{ background:rgba(59,130,246,.16); color:#93baff; border-color:rgba(59,130,246,.34); }
+  .badge.processing{ background:rgba(245,158,11,.15); color:#ffd082; border-color:rgba(245,158,11,.34); }
+  .badge.muted{ background:rgba(239,68,68,.16); color:#ff8f8f; border-color:rgba(239,68,68,.34); }
+
+  .panel{ background:var(--surface); border:1px solid var(--border); border-radius:18px;
+          padding:12px; display:flex; flex-direction:column; gap:9px;
+          box-shadow:0 10px 34px rgba(0,0,0,.36); }
+  .row{ display:flex; gap:9px; }
+  select,.btn{ height:46px; border-radius:12px; font-size:14px; font-weight:600;
+               font-family:inherit; }
+  select{ flex:1; min-width:0; padding:0 36px 0 13px; color:var(--text);
+          border:1px solid var(--border2); -webkit-appearance:none; appearance:none;
+          background:var(--surface2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%238b93a7' stroke-width='1.7' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 13px center; }
+  .btn{ flex:1; border:1px solid transparent; color:#fff; cursor:pointer;
+        display:flex; align-items:center; justify-content:center; text-align:center;
+        transition:transform .06s ease, filter .15s ease; }
+  .btn:active{ transform:scale(.97); filter:brightness(1.12); }
+  #reaskbtn{ background:linear-gradient(135deg,var(--accent2),var(--accent));
+             box-shadow:0 6px 18px rgba(124,92,246,.32); }
+  #livebtn{ background:linear-gradient(135deg,#2563eb,#3b82f6); }
+  #livebtn.on{ background:linear-gradient(135deg,#dc2626,#ef4444); }
+  #checkbtn{ background:var(--surface2); color:var(--text); border-color:var(--border2); }
+  #mutebtn{ background:var(--surface2); color:var(--text); border-color:var(--border2); }
+  #mutebtn.muted{ background:linear-gradient(135deg,#dc2626,#ef4444); color:#fff; border-color:transparent; }
+
+  .qline{ margin:14px 6px 0; font-size:13px; line-height:1.45; color:var(--muted);
+          white-space:pre-wrap; word-wrap:break-word; }
+
+  .answer-card{ margin-top:11px; background:var(--surface); border:1px solid var(--border);
+                border-radius:18px; overflow:hidden; box-shadow:0 12px 36px rgba(0,0,0,.42); }
+  .answer-card .head{ display:flex; align-items:center; padding:12px 16px;
+                      border-bottom:1px solid var(--border);
+                      background:linear-gradient(90deg, rgba(139,92,246,.16), transparent 70%); }
+  .lbl{ font-size:11px; letter-spacing:.16em; text-transform:uppercase;
+        color:var(--muted); font-weight:800; }
+  .act{ margin-left:auto; font-size:12.5px; font-weight:700; color:#c4b5fd;
+        background:rgba(139,92,246,.16); border:1px solid rgba(139,92,246,.32);
+        padding:6px 13px; border-radius:9px; cursor:pointer; }
+  .act:active{ filter:brightness(1.15); }
+  #answer{ padding:18px 16px 22px; font-size:20px; line-height:1.62;
+           white-space:pre-wrap; word-wrap:break-word; min-height:64px; }
+
+  details.inputbox{ margin:14px 6px 0; font-size:12.5px; }
+  details.inputbox summary{ cursor:pointer; padding:6px 0; list-style:none; color:var(--muted); }
+  details.inputbox summary::-webkit-details-marker{ display:none; }
+  details.inputbox summary::before{ content:'+ '; color:var(--faint); }
+  details.inputbox[open] summary::before{ content:'- '; }
+  #capture{ color:var(--faint); padding:2px 0 4px; }
+
+  .hist-head{ display:flex; align-items:center; margin:24px 6px 11px; }
+  .hitem{ margin:0 0 10px; background:var(--surface); border:1px solid var(--border);
+          border-radius:14px; padding:12px 14px; }
+  .hq{ font-size:12.5px; color:var(--muted); white-space:pre-wrap; word-wrap:break-word;
+       margin-bottom:8px; padding-left:11px; border-left:2px solid var(--accent); }
+  .ha{ font-size:15px; line-height:1.52; white-space:pre-wrap; word-wrap:break-word; }
 </style></head>
 <body>
-<header>
-  <span class="title">Voice Answer</span>
-  <span id="badge" class="badge">idle</span>
-</header>
-<div class="controls">
-  <select id="topic" onchange="setTopic()"></select>
-  <select id="amode" onchange="setMode()"></select>
+<div class="wrap">
+  <header>
+    <span class="brand"><span class="logo"><svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="9" y="2.5" width="6" height="12" rx="3" fill="#fff"/><path d="M6 11a6 6 0 0 0 12 0" stroke="#fff" stroke-width="1.9" fill="none" stroke-linecap="round"/><path d="M12 17.5V21" stroke="#fff" stroke-width="1.9" stroke-linecap="round"/></svg></span>Voice Answer</span>
+    <span id="badge" class="badge">idle</span>
+  </header>
+
+  <section class="panel">
+    <div class="row">
+      <select id="topic" onchange="setTopic()"></select>
+      <select id="amode" onchange="setMode()"></select>
+    </div>
+    <button id="reaskbtn" class="btn" onclick="reask()">Re-ask last question with this topic</button>
+    <div class="row">
+      <select id="engine" onchange="setEngine()"></select>
+      <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
+    </div>
+    <div class="row">
+      <button id="checkbtn" class="btn" onclick="checkConn()">Check connections</button>
+      <button id="mutebtn" class="btn" onclick="toggleMute()">Mute</button>
+    </div>
+  </section>
+
+  <div id="transcript" class="qline">-</div>
+
+  <section class="answer-card">
+    <div class="head"><span class="lbl">Answer</span>
+      <button class="act" onclick="copyAnswer()">Copy</button></div>
+    <div id="answer">Waiting... use Right Ctrl (talk) or the keyboard on the PC.</div>
+  </section>
+
+  <details class="inputbox">
+    <summary>Capture details</summary>
+    <div id="capture">Nothing yet.</div>
+  </details>
+
+  <div class="hist-head" id="hlabel" style="display:none">
+    <span class="lbl">History</span>
+    <button class="act" onclick="clearHistory()">Clear</button>
+  </div>
+  <div id="history"></div>
 </div>
-<div class="controls">
-  <button id="reaskbtn" onclick="reask()">Re-ask last question with this topic</button>
-</div>
-<div class="controls">
-  <select id="engine" onchange="setEngine()"></select>
-  <button id="livebtn" onclick="toggleLive()">Live: OFF</button>
-</div>
-<div class="controls">
-  <button id="checkbtn" onclick="checkConn()">Check connections</button>
-  <button id="mutebtn" onclick="toggleMute()">Mute</button>
-</div>
-<div id="transcript" class="qline">-</div>
-<details class="inputbox">
-  <summary>Show capture details</summary>
-  <div id="capture">Nothing yet.</div>
-</details>
-<div class="alabel">Answer
-  <button class="act" onclick="copyAnswer()">Copy</button>
-</div>
-<div id="answer">Waiting... use Right Ctrl (talk) or the keyboard on the PC.</div>
-<div class="alabel" id="hlabel" style="display:none">History
-  <button class="act" onclick="clearHistory()">Clear</button>
-</div>
-<div id="history"></div>
 <script>
 let last = -1;
 let topicsBuilt = false;
@@ -1752,7 +1796,7 @@ function syncEngine(s){
   const lb = document.getElementById('livebtn');
   const on = (s.mode === 'live');
   lb.textContent = on ? 'Live: ON' : 'Live: OFF';
-  lb.className = on ? 'on' : '';
+  lb.classList.toggle('on', on);
 }
 async function setEngine(){
   const sel = document.getElementById('engine');
@@ -1815,7 +1859,7 @@ async function poll(){
     else { b.textContent = txt; b.className = 'badge ' + cls; }
     const mb = document.getElementById('mutebtn');
     mb.textContent = s.muted ? 'Unmute' : 'Mute';
-    mb.className = s.muted ? 'muted' : '';
+    mb.classList.toggle('muted', s.muted);
     syncTopics(s);
     syncModes(s);
     syncEngine(s);
