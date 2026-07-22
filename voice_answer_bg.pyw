@@ -1702,11 +1702,12 @@ PHONE_HTML = """<!doctype html>
   .badge.muted{ background:rgba(239,68,68,.16); color:#ff8f8f; border-color:rgba(239,68,68,.34); }
 
   /* Animated equalizer - runs while the app is hearing voice. */
-  .wave{ display:flex; align-items:center; gap:3px; height:22px; margin-left:14px;
+  .wave{ display:flex; align-items:center; gap:3px; height:26px; margin-left:14px;
          opacity:0; transition:opacity .25s ease; }
   .wave.on{ opacity:1; }
-  .wave span{ width:3px; height:5px; border-radius:2px;
+  .wave span{ width:4px; height:6px; border-radius:2px;
               background:linear-gradient(180deg,var(--accent),var(--accent2));
+              box-shadow:0 0 8px rgba(139,92,246,.55);
               animation:eq .9s ease-in-out infinite; animation-play-state:paused; }
   .wave.on span{ animation-play-state:running; }
   .wave span:nth-child(1){ animation-duration:.70s; animation-delay:.00s; }
@@ -1716,9 +1717,9 @@ PHONE_HTML = """<!doctype html>
   .wave span:nth-child(5){ animation-duration:.75s; animation-delay:.12s; }
   .wave span:nth-child(6){ animation-duration:.95s; animation-delay:.25s; }
   .wave span:nth-child(7){ animation-duration:.86s; animation-delay:.08s; }
-  @keyframes eq{ 0%,100%{ height:5px; } 50%{ height:20px; } }
+  @keyframes eq{ 0%,100%{ height:6px; } 50%{ height:24px; } }
   @media (prefers-reduced-motion: reduce){ .wave.on span{ animation:none;
-                                                          height:12px; } }
+                                                          height:14px; } }
 
   .panel{ background:var(--surface); border:1px solid var(--border); border-radius:18px;
           padding:12px; display:flex; flex-direction:column; gap:9px;
@@ -1977,9 +1978,9 @@ async function poll(){
     const b = document.getElementById('badge');
     if (s.muted){ b.textContent = 'MUTED'; b.className = 'badge muted'; }
     else { b.textContent = txt; b.className = 'badge ' + cls; }
-    // Equalizer animates while the app is hearing voice (recording / live).
-    const hearing = (s.mode === 'voice') ||
-                    (s.mode === 'live' && s.status !== 'processing');
+    // Equalizer animates whenever the mic is live: voice recording, or any
+    // time Live mode is on (it keeps listening even while answering).
+    const hearing = (s.mode === 'voice') || (s.mode === 'live');
     document.getElementById('wave').classList.toggle('on', hearing);
     const mb = document.getElementById('mutebtn');
     mb.textContent = s.muted ? 'Unmute' : 'Mute';
