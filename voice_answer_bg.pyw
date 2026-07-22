@@ -1995,89 +1995,115 @@ def start_web_server():
 
 # ------------------------------ PC mini window ----------------------------- #
 
+# PC window theme (matches the phone page palette).
+UI_BG = "#0f131b"
+UI_SURFACE = "#1c2330"
+UI_TEXT = "#e8ebf2"
+UI_MUTED = "#8b93a7"
+UI_ACCENT = "#8b5cf6"
+UI_BLUE = "#3b82f6"
+UI_GREEN = "#22c55e"
+UI_RED = "#ef4444"
+UI_AMBER = "#f59e0b"
+
+
 class ControlWindow:
     def __init__(self, phone_url):
         self.root = tk.Tk()
         self.root.title("Voice Answer")
-        self.root.geometry("310x490")
+        self.root.geometry("330x545")
         self.root.attributes("-topmost", True)
         self.root.resizable(False, False)
+        self.root.configure(bg=UI_BG)
 
-        self.mode_label = tk.Label(self.root, text="starting...",
-                                   font=("Segoe UI", 15, "bold"))
-        self.mode_label.pack(pady=(10, 2))
+        brand = tk.Frame(self.root, bg=UI_BG)
+        brand.pack(fill="x", pady=(12, 0))
+        tk.Label(brand, text="●  Voice Answer", fg=UI_ACCENT, bg=UI_BG,
+                 font=("Segoe UI", 12, "bold")).pack()
 
-        topic_row = tk.Frame(self.root)
-        topic_row.pack(pady=(0, 2))
-        tk.Label(topic_row, text="Topic:", font=("Segoe UI", 9)).pack(
-            side="left", padx=(0, 4))
+        self.mode_label = tk.Label(self.root, text="starting...", bg=UI_BG,
+                                   fg=UI_MUTED, font=("Segoe UI", 16, "bold"))
+        self.mode_label.pack(pady=(6, 10))
+
         self.topic_var = tk.StringVar(value=CONTROLLER.topic)
-        tk.OptionMenu(topic_row, self.topic_var, *TOPIC_NAMES,
-                      command=CONTROLLER.set_topic).pack(side="left")
-
-        mode_row = tk.Frame(self.root)
-        mode_row.pack(pady=(0, 2))
-        tk.Label(mode_row, text="Mode:", font=("Segoe UI", 9)).pack(
-            side="left", padx=(0, 4))
         self.amode_var = tk.StringVar(value=CONTROLLER.answer_mode)
-        tk.OptionMenu(mode_row, self.amode_var, *ANSWER_MODE_NAMES,
-                      command=CONTROLLER.set_answer_mode).pack(side="left")
-
-        engine_row = tk.Frame(self.root)
-        engine_row.pack(pady=(0, 2))
-        tk.Label(engine_row, text="Engine:", font=("Segoe UI", 9)).pack(
-            side="left", padx=(0, 4))
         self.engine_var = tk.StringVar(value=CONTROLLER.engine)
-        tk.OptionMenu(engine_row, self.engine_var, *ENGINE_NAMES,
-                      command=CONTROLLER.set_engine).pack(side="left")
+        self._opt_row("Topic", self.topic_var, TOPIC_NAMES,
+                      CONTROLLER.set_topic)
+        self._opt_row("Mode", self.amode_var, ANSWER_MODE_NAMES,
+                      CONTROLLER.set_answer_mode)
+        self._opt_row("Engine", self.engine_var, ENGINE_NAMES,
+                      CONTROLLER.set_engine)
 
-        self.button = tk.Button(self.root, text="Loading model...", width=22,
-                                height=1, state="disabled",
-                                command=CONTROLLER.toggle)
-        self.button.pack(pady=(4, 2))
+        self.button = self._btn(self.root, "Loading model...",
+                                CONTROLLER.toggle, UI_SURFACE, UI_MUTED)
+        self.button.config(state="disabled")
+        self.button.pack(fill="x", padx=16, pady=(10, 3))
+        self.kb_button = self._btn(self.root, "Start Keyboard",
+                                   self._kb_clicked, UI_SURFACE, UI_TEXT)
+        self.kb_button.config(state="disabled")
+        self.kb_button.pack(fill="x", padx=16, pady=3)
+        self.live_button = self._btn(self.root, "Start Live",
+                                     CONTROLLER.toggle_live, UI_SURFACE, UI_TEXT)
+        self.live_button.config(state="disabled")
+        self.live_button.pack(fill="x", padx=16, pady=3)
 
-        self.kb_button = tk.Button(self.root, text="Start Keyboard", width=22,
-                                   height=1, state="disabled",
-                                   command=self._kb_clicked)
-        self.kb_button.pack(pady=(0, 2))
-
-        self.live_button = tk.Button(self.root, text="Start Live", width=22,
-                                     height=1, state="disabled",
-                                     command=CONTROLLER.toggle_live)
-        self.live_button.pack(pady=(0, 2))
-
-        mute_row = tk.Frame(self.root)
-        mute_row.pack(pady=(2, 0))
-        self.mute_button = tk.Button(mute_row, text="Mute", width=8,
-                                     command=CONTROLLER.toggle_muted)
-        self.mute_button.pack(side="left", padx=(0, 6))
+        mute_row = tk.Frame(self.root, bg=UI_BG)
+        mute_row.pack(fill="x", padx=16, pady=(7, 3))
+        self.mute_button = self._btn(mute_row, "Mute", CONTROLLER.toggle_muted,
+                                     UI_SURFACE, UI_TEXT)
+        self.mute_button.pack(side="left", expand=True, fill="x", padx=(0, 4))
         self.mouse_var = tk.BooleanVar(value=CONTROLLER.mouse_control)
         self.mouse_check = tk.Checkbutton(
             mute_row, text="Mouse mute", variable=self.mouse_var,
-            command=self._toggle_mouse, font=("Segoe UI", 9))
-        self.mouse_check.pack(side="left")
+            command=self._toggle_mouse, font=("Segoe UI", 9),
+            bg=UI_BG, fg=UI_MUTED, selectcolor=UI_SURFACE,
+            activebackground=UI_BG, activeforeground=UI_TEXT,
+            highlightthickness=0, bd=0)
+        self.mouse_check.pack(side="left", padx=(6, 0))
 
-        util_row = tk.Frame(self.root)
-        util_row.pack(pady=(2, 2))
-        self.check_button = tk.Button(util_row, text="Check connections",
-                                      width=16, command=self._check_clicked)
-        self.check_button.pack(side="left", padx=(0, 4))
-        self.restart_button = tk.Button(util_row, text="Restart", width=8,
-                                        command=self.restart)
-        self.restart_button.pack(side="left")
+        util_row = tk.Frame(self.root, bg=UI_BG)
+        util_row.pack(fill="x", padx=16, pady=3)
+        self.check_button = self._btn(util_row, "Check connections",
+                                      self._check_clicked, UI_SURFACE, UI_TEXT)
+        self.check_button.pack(side="left", expand=True, fill="x", padx=(0, 4))
+        self.restart_button = self._btn(util_row, "Restart", self.restart,
+                                        UI_SURFACE, UI_TEXT)
+        self.restart_button.pack(side="left", padx=(4, 0))
 
-        self.status = tk.Label(self.root, text="", fg="gray",
-                               font=("Segoe UI", 9))
-        self.status.pack()
+        self.status = tk.Label(self.root, text="", fg=UI_MUTED, bg=UI_BG,
+                               font=("Segoe UI", 9), wraplength=300)
+        self.status.pack(pady=(9, 2))
 
         short = phone_url.replace("http://", "")
-        tk.Label(self.root,
-                 text="Right Ctrl = talk   |   Caps Lock = type",
-                 fg="#6b7280", font=("Segoe UI", 8)).pack(pady=(8, 0))
+        tk.Label(self.root, text="Right Ctrl = talk   |   Caps Lock = type",
+                 fg=UI_MUTED, bg=UI_BG, font=("Segoe UI", 8)).pack(pady=(6, 0))
         tk.Label(self.root, text=f"Answer on phone: {short}",
-                 fg="#6b7280", font=("Segoe UI", 8)).pack()
+                 fg=UI_MUTED, bg=UI_BG, font=("Segoe UI", 8)).pack(pady=(0, 10))
 
         self.root.after(200, self._refresh)
+
+    def _btn(self, parent, text, cmd, bg, fg):
+        return tk.Button(parent, text=text, command=cmd,
+                         font=("Segoe UI", 10, "bold"),
+                         bg=bg, fg=fg, activebackground=bg, activeforeground=fg,
+                         relief="flat", bd=0, highlightthickness=0,
+                         disabledforeground=UI_MUTED, cursor="hand2",
+                         padx=8, pady=9)
+
+    def _opt_row(self, label, var, names, cmd):
+        row = tk.Frame(self.root, bg=UI_BG)
+        row.pack(fill="x", padx=16, pady=2)
+        tk.Label(row, text=label, width=6, anchor="w", fg=UI_MUTED, bg=UI_BG,
+                 font=("Segoe UI", 9)).pack(side="left")
+        om = tk.OptionMenu(row, var, *names, command=cmd)
+        om.config(bg=UI_SURFACE, fg=UI_TEXT, activebackground=UI_SURFACE,
+                  activeforeground=UI_TEXT, relief="flat", bd=0,
+                  highlightthickness=0, font=("Segoe UI", 9), anchor="w",
+                  cursor="hand2", indicatoron=True)
+        om["menu"].config(bg=UI_SURFACE, fg=UI_TEXT, activebackground=UI_ACCENT,
+                          activeforeground="white", bd=0)
+        om.pack(side="left", fill="x", expand=True)
 
     def enable(self):
         CONTROLLER.ready = True
@@ -2172,8 +2198,9 @@ class ControlWindow:
         muted = snap.get("muted", False)
         self.mute_button.config(
             text="Unmute" if muted else "Mute",
-            bg="#e74c3c" if muted else "SystemButtonFace",
-            fg="white" if muted else "black")
+            bg=UI_RED if muted else UI_SURFACE,
+            fg="white" if muted else UI_TEXT,
+            activebackground=UI_RED if muted else UI_SURFACE)
         if self.mouse_var.get() != snap.get("mouse_control", False):
             self.mouse_var.set(snap.get("mouse_control", False))
         # Keep the PC dropdowns in sync if changed on the phone.
@@ -2185,54 +2212,57 @@ class ControlWindow:
             self.engine_var.set(snap["engine"])
         # Live button reflects live state everywhere.
         if mode == "live":
-            self.live_button.config(text="Stop Live", bg="#e74c3c", fg="white",
-                                    state="normal")
+            self.live_button.config(text="Stop Live", bg=UI_RED, fg="white",
+                                    activebackground=UI_RED, state="normal")
         else:
-            self.live_button.config(text="Start Live", bg="SystemButtonFace",
-                                    fg="black",
+            self.live_button.config(text="Start Live", bg=UI_SURFACE,
+                                    fg=UI_TEXT, activebackground=UI_SURFACE,
                                     state="normal" if CONTROLLER.ready
                                     and mode == "idle" else "disabled")
         if not CONTROLLER.ready:
-            self.mode_label.config(text="LOADING", fg="gray")
-            self.button.config(text="Loading model...", state="disabled")
-            self.kb_button.config(text="Start Keyboard", state="disabled")
+            self.mode_label.config(text="LOADING", fg=UI_MUTED)
+            self.button.config(text="Loading model...", state="disabled",
+                               bg=UI_SURFACE, fg=UI_MUTED)
+            self.kb_button.config(text="Start Keyboard", state="disabled",
+                                  bg=UI_SURFACE, fg=UI_TEXT)
             self.status.config(text="loading speech model...")
         elif mode == "live":
             lbl = "LIVE - answering" if status == "processing" \
                 else "LIVE - listening"
-            self.mode_label.config(text=lbl, fg="#e74c3c")
+            self.mode_label.config(text=lbl, fg=UI_RED)
             self.button.config(text="(live mode)", state="disabled",
-                               bg="SystemButtonFace", fg="black")
+                               bg=UI_SURFACE, fg=UI_MUTED)
             self.kb_button.config(text="Start Keyboard", state="disabled",
-                                  bg="SystemButtonFace", fg="black")
+                                  bg=UI_SURFACE, fg=UI_MUTED)
             self.status.config(text="listening continuously - Stop Live to end")
         elif mode == "voice" or status == "recording":
-            self.mode_label.config(text="VOICE  - recording", fg="#e74c3c")
-            self.button.config(text="Stop Recording", bg="#e74c3c",
-                               fg="white", state="normal")
+            self.mode_label.config(text="VOICE - recording", fg=UI_RED)
+            self.button.config(text="Stop Recording", bg=UI_RED, fg="white",
+                               activebackground=UI_RED, state="normal")
             self.kb_button.config(text="Start Keyboard", state="disabled",
-                                  bg="SystemButtonFace", fg="black")
+                                  bg=UI_SURFACE, fg=UI_MUTED)
             self.status.config(text="release Right Ctrl (or click) to send")
         elif mode == "text":
-            self.mode_label.config(text="TEXT  - typing", fg="#3b82f6")
+            self.mode_label.config(text="TEXT - typing", fg=UI_BLUE)
             self.button.config(text="(typing...)", state="disabled",
-                               bg="SystemButtonFace", fg="black")
+                               bg=UI_SURFACE, fg=UI_MUTED)
             self.kb_button.config(text="Stop & Send", state="normal",
-                                  bg="#3b82f6", fg="white")
+                                  bg=UI_BLUE, fg="white", activebackground=UI_BLUE)
             self.status.config(text="type now - click Stop & Send when done")
         elif status == "processing":
-            self.mode_label.config(text="PROCESSING", fg="#b8860b")
+            self.mode_label.config(text="PROCESSING", fg=UI_AMBER)
             self.button.config(text="working...", state="disabled",
-                               bg="SystemButtonFace", fg="black")
+                               bg=UI_SURFACE, fg=UI_MUTED)
             self.kb_button.config(text="Start Keyboard", state="disabled",
-                                  bg="SystemButtonFace", fg="black")
+                                  bg=UI_SURFACE, fg=UI_MUTED)
             self.status.config(text="transcribing / asking the model...")
         else:
-            self.mode_label.config(text="IDLE", fg="#2ecc71")
-            self.button.config(text="Start Recording", bg="#2ecc71",
-                               fg="white", state="normal")
+            self.mode_label.config(text="IDLE", fg=UI_GREEN)
+            self.button.config(text="Start Recording", bg=UI_GREEN, fg="white",
+                               activebackground=UI_GREEN, state="normal")
             self.kb_button.config(text="Start Keyboard", state="normal",
-                                  bg="SystemButtonFace", fg="black")
+                                  bg=UI_SURFACE, fg=UI_TEXT,
+                                  activebackground=UI_SURFACE)
             self.status.config(text="talk: Right Ctrl  |  type / live: buttons")
         self.root.after(250, self._refresh)
 
