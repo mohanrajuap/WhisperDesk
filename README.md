@@ -209,6 +209,18 @@ accident.
   fix Whisper's common tech mis-hearings (e.g. `sequel` → `SQL`, `get hub` →
   `GitHub`, `cube control` → `kubectl`). Whole-word, case-insensitive. Add your
   own domain terms.
+- `topic_vocab` — extra Whisper vocabulary added **only when the matching topic
+  is selected**, so domain words in that area transcribe better (e.g. picking
+  **SQL** primes it for `SELECT`, `LEFT JOIN`, `HAVING`; **Kubernetes** for
+  `kubectl`, `pod`, `ingress`). A `{"Topic": "comma, terms"}` map — extend it
+  for your own topics.
+
+The **Answer** on the phone also has follow-up buttons — **Example**, **Explain
+more**, and **Simpler** — that re-ask the last question for a worked example, a
+fuller explanation, or a beginner-friendly version.
+
+The log file (`voice_answer.log`) now rotates automatically (1 MB × 3), so it
+never grows without bound.
 - `ollama_keep_alive` — how long Ollama keeps the model loaded in RAM after an
   answer (`30m`, `2h`, `-1` = forever). Removes the model-reload stall after
   the app has been idle.

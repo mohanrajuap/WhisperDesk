@@ -50,11 +50,14 @@ except ImportError:
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-logging.basicConfig(
-    filename=os.path.join(BASE_DIR, "voice_answer.log"),
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)s  %(message)s",
-)
+# Rotating log so it never grows without bound (1 MB x 3 files).
+from logging.handlers import RotatingFileHandler  # noqa: E402
+_log_handler = RotatingFileHandler(
+    os.path.join(BASE_DIR, "voice_answer.log"), maxBytes=1_000_000,
+    backupCount=3, encoding="utf-8")
+_log_handler.setFormatter(
+    logging.Formatter("%(asctime)s  %(levelname)s  %(message)s"))
+logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
 log = logging.getLogger("voice_answer")
 
 try:
@@ -204,6 +207,35 @@ DEFAULT_CONFIG = {
                      "injection, garbage collection, big O, hash map, "
                      "linked list, binary tree, HTTP, TCP, compiler, "
                      "runtime, framework",
+    # Extra Whisper vocabulary added only when a matching topic is selected,
+    # so domain words in that area transcribe better (topic-aware hearing).
+    "topic_vocab": {
+        "SQL": "SELECT, INSERT, UPDATE, DELETE, JOIN, LEFT JOIN, INNER JOIN, "
+               "GROUP BY, ORDER BY, HAVING, WHERE, subquery, index, view, "
+               "primary key, foreign key, schema, transaction, rollback",
+        "SQL query": "SELECT, JOIN, GROUP BY, HAVING, WHERE, ORDER BY, "
+                     "subquery, aggregate, COUNT, SUM, DISTINCT",
+        "Unix": "ls, cd, grep, awk, sed, chmod, chown, ps, kill, cron, "
+                "systemd, permissions, pipe, stdout, stderr, symlink",
+        "Unix commands": "grep, awk, sed, find, xargs, tar, chmod, chown, "
+                         "ps, top, kill, netstat, ssh, scp, rsync",
+        "Shell scripting": "bash, shebang, if, then, fi, for, while, case, "
+                           "variable, function, exit code, pipe, redirect",
+        "Python": "def, class, import, lambda, list comprehension, generator, "
+                  "decorator, async, await, pip, numpy, pandas, dict, tuple",
+        "Kubernetes": "kubectl, pod, deployment, service, namespace, ingress, "
+                      "ConfigMap, secret, replica, node, cluster, manifest",
+        "Docker/DevOps": "Docker, Dockerfile, image, container, compose, "
+                         "volume, registry, build, CI/CD, pipeline, Kubernetes",
+        "Terraform": "Terraform, HCL, provider, resource, module, state, plan, "
+                     "apply, variable, output",
+        "SWIFT": "SWIFT, MT103, MT202, MT940, BIC, IBAN, beneficiary, "
+                 "ordering customer, correspondent, settlement, remittance",
+        "MT messages": "MT103, MT202, MT940, MT950, field 20, field 32A, "
+                       "field 50, field 59, tag, block, narrative",
+        "Git": "git, commit, branch, merge, rebase, stash, cherry-pick, "
+               "pull request, remote, origin, HEAD, checkout",
+    },
     "whisper_beam_size": 5,       # higher = more accurate transcript, slower
     "live_beam_size": 1,          # keep live mode fast (short utterances)
     "whisper_vad": False,         # drop non-speech (can clip very short speech)
@@ -324,6 +356,7 @@ WHISPER_LANGUAGE = (CFG.get("whisper_language") or "").strip() or None
 WHISPER_VOCAB = (CFG.get("whisper_vocab") or "").strip() or None
 WHISPER_BEAM = max(1, int(CFG.get("whisper_beam_size", 5)))
 LIVE_BEAM = max(1, int(CFG.get("live_beam_size", 1)))
+TOPIC_VOCAB = CFG.get("topic_vocab") or {}
 WHISPER_VAD = bool(CFG.get("whisper_vad", False))
 AUDIO_NORMALIZE = bool(CFG.get("audio_normalize", True))
 # Precompiled whole-word/phrase corrections for common tech mis-hearings.
@@ -586,13 +619,13 @@ class Transcriber:
     def __init__(self, model_size=WHISPER_MODEL_SIZE):
         self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
 
-    def transcribe(self, wav_path, beam_size=None):
+    def transcribe(self, wav_path, beam_size=None, vocab=None):
         segments, info = self.model.transcribe(
             wav_path,
             vad_filter=WHISPER_VAD,
             beam_size=beam_size or WHISPER_BEAM,   # higher = more accurate
             language=WHISPER_LANGUAGE,             # skip language detection
-            initial_prompt=WHISPER_VOCAB,          # vocabulary hint
+            initial_prompt=vocab or WHISPER_VOCAB,  # vocabulary hint
             condition_on_previous_text=False,      # avoid hallucination drift
             compression_ratio_threshold=2.4,       # drop gibberish
             log_prob_threshold=-1.0,
@@ -910,6 +943,15 @@ class Controller:
     def style(self):
         return ANSWER_MODES.get(self.answer_mode, "")
 
+    def vocab_hint(self):
+        """Base Whisper vocab plus extra terms for the current topic, so
+        domain words in that area transcribe more accurately."""
+        extra = TOPIC_VOCAB.get(self.topic, "")
+        base = WHISPER_VOCAB or ""
+        if extra:
+            return (base + ", " + extra) if base else extra
+        return base or None
+
     def compose(self, text, source="voice"):
         """Build a clearly-labelled user message: topic context on its own
         line, and the question tagged with how it was captured so the LLM
@@ -1007,7 +1049,8 @@ class Controller:
                              "captured). Set a wired/Realtek device as "
                              "Default output, or use a virtual audio cable.")
                 return
-            transcript = self.transcriber.transcribe(wav)
+            transcript = self.transcriber.transcribe(
+                wav, vocab=self.vocab_hint())
             try:
                 os.remove(wav)
             except OSError:
@@ -1062,6 +1105,9 @@ class Controller:
             "explain": "Now give a full, detailed explanation for this: the "
                        "key concepts, how and why it works, and any important "
                        "caveats. Do not just give an example.",
+            "simpler": "Now explain this in the simplest possible terms, as if "
+                       "to a beginner - short sentences, everyday words, no "
+                       "jargon (or define any term you must use).",
         }.get(kind)
         if not instr:
             return
@@ -1385,7 +1431,8 @@ class LiveEngine:
             wf.writeframes(raw)
         STATE.update(status="processing")
         # Live uses a smaller beam for speed (short utterances).
-        text = CONTROLLER.transcriber.transcribe(path, beam_size=LIVE_BEAM)
+        text = CONTROLLER.transcriber.transcribe(
+            path, beam_size=LIVE_BEAM, vocab=CONTROLLER.vocab_hint())
         try:
             os.remove(path)
         except OSError:
@@ -1925,8 +1972,9 @@ PHONE_HTML = """<!doctype html>
     </section>
 
     <div class="row followups">
-      <button class="btn f" onclick="elaborate('example')">Give example</button>
-      <button class="btn f" onclick="elaborate('explain')">Full explanation</button>
+      <button class="btn f" onclick="elaborate('example')">Example</button>
+      <button class="btn f" onclick="elaborate('explain')">Explain more</button>
+      <button class="btn f" onclick="elaborate('simpler')">Simpler</button>
     </div>
 
     <details class="inputbox">
@@ -2052,8 +2100,10 @@ async function reask(){
   poll();
 }
 async function elaborate(kind){
-  document.getElementById('answer').textContent = (kind === 'example')
-    ? 'Getting a worked example...' : 'Getting a full explanation...';
+  const msg = {example:'Getting a worked example...',
+               explain:'Getting a full explanation...',
+               simpler:'Explaining it more simply...'}[kind] || 'Working...';
+  document.getElementById('answer').textContent = msg;
   try{ await fetch('/elaborate?name=' + kind, {method:'POST'}); }catch(e){}
   poll();
 }

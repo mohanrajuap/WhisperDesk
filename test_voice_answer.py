@@ -257,10 +257,33 @@ class TestElaborate(unittest.TestCase):
         va.CONTROLLER.elaborate("bogus")
         self.assertIsNone(FakeOllama.last_payload)
 
+    def test_simpler_sends_beginner_instruction(self):
+        va.CONTROLLER.elaborate("simpler")
+        sent = FakeOllama.last_payload["messages"][-1]["content"]
+        self.assertIn("reverse a linked list", sent)
+        self.assertIn("simplest possible terms", sent)
+
     def test_no_prior_question_is_safe(self):
         va.CONTROLLER.last_question = ""
         va.CONTROLLER.elaborate("example")  # must not raise
         self.assertIn("No previous question", va.STATE.snapshot()["answer"])
+
+
+class TestTopicVocab(unittest.TestCase):
+    """Topic-aware Whisper vocabulary."""
+
+    def tearDown(self):
+        va.CONTROLLER.set_topic(va.DEFAULT_TOPIC)
+
+    def test_hint_adds_topic_terms(self):
+        va.CONTROLLER.set_topic("SQL")
+        hint = va.CONTROLLER.vocab_hint()
+        self.assertIn("LEFT JOIN", hint)          # SQL-specific term
+        self.assertIn("kubectl", hint)            # base vocab still there
+
+    def test_hint_without_topic_terms_is_base(self):
+        va.CONTROLLER.set_topic("General")        # no topic_vocab entry
+        self.assertEqual(va.CONTROLLER.vocab_hint(), va.WHISPER_VOCAB)
 
 
 class TestRoles(unittest.TestCase):
