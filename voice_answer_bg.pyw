@@ -25,6 +25,7 @@ import sys
 import json
 import time
 import wave
+import re
 import socket
 import logging
 import tempfile
@@ -203,6 +204,19 @@ DEFAULT_CONFIG = {
                      "injection, garbage collection, big O, hash map, "
                      "linked list, binary tree, HTTP, TCP, compiler, "
                      "runtime, framework",
+    "whisper_beam_size": 5,       # higher = more accurate transcript, slower
+    "live_beam_size": 1,          # keep live mode fast (short utterances)
+    "whisper_vad": False,         # drop non-speech (can clip very short speech)
+    "audio_normalize": True,      # boost quiet captures before transcription
+    # Fix common Whisper mis-hearings of tech terms (word/phrase -> correct).
+    "corrections": {
+        "sequel": "SQL", "my sequel": "MySQL", "no sequel": "NoSQL",
+        "get hub": "GitHub", "git hub": "GitHub",
+        "cube control": "kubectl", "kube control": "kubectl",
+        "cubernetes": "Kubernetes", "java script": "JavaScript",
+        "type script": "TypeScript", "node js": "Node.js",
+        "terra form": "Terraform", "c sharp": "C#", "c plus plus": "C++",
+    },
     "context_turns": 1,           # previous Q&A pairs sent for follow-ups
     "history_max": 20,            # answers kept in the phone History list
     # Mouse mute control: when enabled, a mouse button mutes audio to the
@@ -308,6 +322,15 @@ MAX_ANSWER_TOKENS = int(CFG.get("max_answer_tokens", 0) or 0)
 LLM_TEMPERATURE = float(CFG.get("llm_temperature", 0.3))
 WHISPER_LANGUAGE = (CFG.get("whisper_language") or "").strip() or None
 WHISPER_VOCAB = (CFG.get("whisper_vocab") or "").strip() or None
+WHISPER_BEAM = max(1, int(CFG.get("whisper_beam_size", 5)))
+LIVE_BEAM = max(1, int(CFG.get("live_beam_size", 1)))
+WHISPER_VAD = bool(CFG.get("whisper_vad", False))
+AUDIO_NORMALIZE = bool(CFG.get("audio_normalize", True))
+# Precompiled whole-word/phrase corrections for common tech mis-hearings.
+_CORRECTIONS = [
+    (re.compile(r"\b" + re.escape(k) + r"\b", re.IGNORECASE), v)
+    for k, v in (CFG.get("corrections") or {}).items()
+]
 CONTEXT_TURNS = max(0, int(CFG.get("context_turns", 1)))
 HISTORY_MAX = max(0, int(CFG.get("history_max", 20)))
 
@@ -477,6 +500,7 @@ class AudioRecorder:
         except Exception:  # noqa: BLE001
             self.last_peak = None
         raw, ch, rate = downmix_for_whisper(raw, ch, rate)
+        raw = normalize_pcm(raw)
         path = os.path.join(
             tempfile.gettempdir(), f"voice_answer_{int(time.time())}.wav"
         )
@@ -532,19 +556,52 @@ def merge_segments(segments):
     return clean_transcript(" ".join(parts))
 
 
+def apply_corrections(text):
+    """Fix common Whisper mis-hearings of tech terms (whole-word, case-
+    insensitive), e.g. 'sequel' -> 'SQL', 'get hub' -> 'GitHub'."""
+    for pat, val in _CORRECTIONS:
+        text = pat.sub(val, text)
+    return text
+
+
+def normalize_pcm(raw, target=0.95, floor=250, max_gain=8.0):
+    """Boost quiet mono int16 audio toward a target peak so Whisper hears it
+    better. Leaves silence/noise (below `floor`) and already-loud audio alone,
+    and caps the gain so background hiss isn't blown up."""
+    if np is None or not AUDIO_NORMALIZE or not raw:
+        return raw
+    arr = np.frombuffer(raw, dtype=np.int16)
+    if not arr.size:
+        return raw
+    peak = int(np.abs(arr).max())
+    tgt = target * 32767
+    if peak < floor or peak >= tgt:
+        return raw
+    gain = min(tgt / peak, max_gain)
+    out = np.clip(arr.astype(np.float32) * gain, -32768, 32767).astype(np.int16)
+    return out.tobytes()
+
+
 class Transcriber:
     def __init__(self, model_size=WHISPER_MODEL_SIZE):
         self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
 
-    def transcribe(self, wav_path):
+    def transcribe(self, wav_path, beam_size=None):
         segments, info = self.model.transcribe(
-            wav_path, vad_filter=False, beam_size=1,
-            language=WHISPER_LANGUAGE,       # skip language detection
-            initial_prompt=WHISPER_VOCAB,    # vocabulary hint for tech terms
+            wav_path,
+            vad_filter=WHISPER_VAD,
+            beam_size=beam_size or WHISPER_BEAM,   # higher = more accurate
+            language=WHISPER_LANGUAGE,             # skip language detection
+            initial_prompt=WHISPER_VOCAB,          # vocabulary hint
+            condition_on_previous_text=False,      # avoid hallucination drift
+            compression_ratio_threshold=2.4,       # drop gibberish
+            log_prob_threshold=-1.0,
+            no_speech_threshold=0.6,
         )
-        text = merge_segments(segments)
-        log.info("whisper lang=%s -> %d chars",
-                 getattr(info, "language", "?"), len(text))
+        text = apply_corrections(merge_segments(segments))
+        log.info("whisper lang=%s beam=%s -> %d chars",
+                 getattr(info, "language", "?"), beam_size or WHISPER_BEAM,
+                 len(text))
         return text
 
 
@@ -1318,6 +1375,7 @@ class LiveEngine:
 
     def _process(self, raw, ch, rate):
         raw, ch, rate = downmix_for_whisper(raw, ch, rate)
+        raw = normalize_pcm(raw)
         path = os.path.join(tempfile.gettempdir(),
                             f"live_{int(time.time()*1000)}.wav")
         with wave.open(path, "wb") as wf:
@@ -1326,7 +1384,8 @@ class LiveEngine:
             wf.setframerate(rate)
             wf.writeframes(raw)
         STATE.update(status="processing")
-        text = CONTROLLER.transcriber.transcribe(path)
+        # Live uses a smaller beam for speed (short utterances).
+        text = CONTROLLER.transcriber.transcribe(path, beam_size=LIVE_BEAM)
         try:
             os.remove(path)
         except OSError:

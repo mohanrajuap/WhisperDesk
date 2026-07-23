@@ -122,6 +122,37 @@ class TestAudio(unittest.TestCase):
         self.assertEqual(out, b"")
 
 
+class TestAccuracyUpgrades(unittest.TestCase):
+    """Mishearing corrections and quiet-audio normalization."""
+
+    def test_corrections_fix_tech_terms(self):
+        self.assertEqual(va.apply_corrections("how do I use sequel"),
+                         "how do I use SQL")
+        self.assertEqual(va.apply_corrections("push to get hub"),
+                         "push to GitHub")
+        self.assertEqual(va.apply_corrections("run cube control get pods"),
+                         "run kubectl get pods")
+
+    def test_corrections_are_whole_word(self):
+        # 'sequel' inside another word must not be replaced.
+        self.assertEqual(va.apply_corrections("sequelize is an ORM"),
+                         "sequelize is an ORM")
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_normalize_boosts_quiet_audio(self):
+        quiet = (np.ones(1000, dtype=np.int16) * 1000).tobytes()  # peak 1000
+        out = va.normalize_pcm(quiet)
+        self.assertGreater(int(np.abs(np.frombuffer(out, np.int16)).max()),
+                           5000)  # boosted well above the original 1000
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_normalize_leaves_silence_and_loud_alone(self):
+        silent = (np.ones(1000, dtype=np.int16) * 50).tobytes()   # below floor
+        self.assertEqual(va.normalize_pcm(silent), silent)
+        loud = (np.ones(1000, dtype=np.int16) * 32000).tobytes()  # already loud
+        self.assertEqual(va.normalize_pcm(loud), loud)
+
+
 class TestTranscriptCleanup(unittest.TestCase):
     def test_junk_hallucinations_dropped(self):
         for junk in ("Thanks for watching!", " thank you. ", "you", "Bye."):

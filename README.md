@@ -193,7 +193,22 @@ accident.
 - `enters_to_send` — how many Enter presses end typing in text mode.
 - `voice_key` / `text_key` — any key name the `keyboard` library understands
   (e.g. `right ctrl`, `right shift`, `scroll lock`, `pause`).
-- `whisper_model` — `tiny` (fastest) / `base` / `small` (most accurate).
+- `whisper_model` — `tiny` (fastest) / `base` / `small` (most accurate). For
+  English use the English-only variants for a real accuracy bump at the same
+  speed: **`base.en`** or **`small.en`** (recommended). They download on first
+  use.
+- `whisper_beam_size` — decoding beam width for voice/text transcription
+  (default `5`). Higher = more accurate, a little slower (fine post-recording).
+- `live_beam_size` — beam for live mode (default `1`, kept fast for short
+  utterances).
+- `whisper_vad` — drop non-speech with Silero VAD (default `false`; can clip
+  very short questions if enabled).
+- `audio_normalize` — boost quiet captures toward a target volume before
+  transcription (default `true`); helps when system audio is low.
+- `corrections` — a `{"misheard": "correct"}` map applied to the transcript to
+  fix Whisper's common tech mis-hearings (e.g. `sequel` → `SQL`, `get hub` →
+  `GitHub`, `cube control` → `kubectl`). Whole-word, case-insensitive. Add your
+  own domain terms.
 - `ollama_keep_alive` — how long Ollama keeps the model loaded in RAM after an
   answer (`30m`, `2h`, `-1` = forever). Removes the model-reload stall after
   the app has been idle.
