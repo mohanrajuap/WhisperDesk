@@ -275,6 +275,10 @@ def load_config():
             for k in DEFAULT_CONFIG:
                 if k in user:
                     cfg[k] = user[k]
+            unknown = [k for k in user if k not in DEFAULT_CONFIG]
+            if unknown:
+                log.warning("config.json has unknown keys (ignored - typo?): "
+                            "%s", ", ".join(unknown))
             log.info("loaded config.json")
         except Exception:  # noqa: BLE001
             log.exception("bad config.json; using defaults")
@@ -297,9 +301,10 @@ OLLAMA_MODEL = os.environ.get("VA_OLLAMA_MODEL", CFG["ollama_model"])
 
 SYSTEM_PROMPT = (
     "You are an expert technical assistant. Lead with the answer - no "
-    "preamble, and never restate the question. Use plain text only (no "
-    "markdown symbols like ** or ##); put any commands, code, or SQL on "
-    "their own lines. Be accurate: if you are unsure, or the answer depends "
+    "preamble, and never restate the question. Write explanations in plain "
+    "prose (no markdown headings or ** bold **). When you show a command, "
+    "code, or SQL, put it in a fenced ```code block``` on its own lines. "
+    "Be accurate: if you are unsure, or the answer depends "
     "on specifics you were not given, say so briefly instead of inventing "
     "facts. If a 'Topic context' line is present, answer strictly within "
     "that topic. A question marked as coming from speech recognition may be "
@@ -638,10 +643,12 @@ class Transcriber:
         return text
 
 
-def ask_llm(text, style="", engine="offline", history=None, on_delta=None):
+def ask_llm(text, style="", engine="offline", history=None, on_delta=None,
+            usage=None):
     """Ask the LLM. Streams: on_delta(partial_text) is called as tokens
     arrive so the UI can show the answer while it's being generated.
-    `history` is a list of (question, answer) pairs for follow-up context."""
+    `history` is a list of (question, answer) pairs for follow-up context.
+    If `usage` is a dict, it is filled with token counts when available."""
     system = SYSTEM_PROMPT + ((" " + style) if style else "")
     messages = [{"role": "system", "content": system}]
     for q, a in (history or []):
@@ -649,11 +656,11 @@ def ask_llm(text, style="", engine="offline", history=None, on_delta=None):
         messages.append({"role": "assistant", "content": a})
     messages.append({"role": "user", "content": text})
     if engine == "online":
-        return _ask_online(messages, on_delta)
-    return _ask_ollama(messages, on_delta)
+        return _ask_online(messages, on_delta, usage)
+    return _ask_ollama(messages, on_delta, usage)
 
 
-def _ask_ollama(messages, on_delta=None):
+def _ask_ollama(messages, on_delta=None, usage=None):
     payload = {"model": OLLAMA_MODEL, "stream": True, "messages": messages,
                "keep_alive": OLLAMA_KEEP_ALIVE,
                "options": {"temperature": LLM_TEMPERATURE}}
@@ -675,18 +682,24 @@ def _ask_ollama(messages, on_delta=None):
             if on_delta:
                 on_delta("".join(parts))
         if data.get("done"):
+            if usage is not None:
+                p = data.get("prompt_eval_count") or 0
+                c = data.get("eval_count") or 0
+                if p or c:
+                    usage.update(prompt=p, completion=c, total=p + c)
             break
     return "".join(parts).strip()
 
 
-def _ask_online(messages, on_delta=None):
+def _ask_online(messages, on_delta=None, usage=None):
     if not ONLINE_API_KEY:
         return ("No online API key set. Add your key to config.json "
                 "(\"online_api_key\") and restart.")
     headers = {"Authorization": f"Bearer {ONLINE_API_KEY}",
                "Content-Type": "application/json"}
     payload = {"model": ONLINE_MODEL, "stream": True, "messages": messages,
-               "temperature": LLM_TEMPERATURE}
+               "temperature": LLM_TEMPERATURE,
+               "stream_options": {"include_usage": True}}
     if MAX_ANSWER_TOKENS > 0:
         payload["max_tokens"] = MAX_ANSWER_TOKENS
     resp = requests.post(ONLINE_API_URL, json=payload, headers=headers,
@@ -710,14 +723,21 @@ def _ask_online(messages, on_delta=None):
         if chunk == "[DONE]":
             break
         try:
-            delta = json.loads(chunk)["choices"][0].get("delta", {})
-        except (ValueError, KeyError, IndexError):
+            obj = json.loads(chunk)
+        except ValueError:
             continue
-        piece = delta.get("content") or ""
-        if piece:
-            parts.append(piece)
-            if on_delta:
-                on_delta("".join(parts))
+        if usage is not None and obj.get("usage"):
+            u = obj["usage"]
+            usage.update(prompt=u.get("prompt_tokens"),
+                         completion=u.get("completion_tokens"),
+                         total=u.get("total_tokens"))
+        choices = obj.get("choices") or []
+        if choices:
+            piece = (choices[0].get("delta", {}) or {}).get("content") or ""
+            if piece:
+                parts.append(piece)
+                if on_delta:
+                    on_delta("".join(parts))
     if parts:
         return "".join(parts).strip()
     try:  # non-streaming fallback: whole body was one JSON object
@@ -810,9 +830,30 @@ class State:
         self.capture = ""
         self.transcript = ""
         self.answer = ""
-        self.history = []  # completed Q&A pairs shown on the phone
+        self.history = self._load_history()  # persists across restarts
         self.muted = False        # when True, audio is not sent to the model
         self.mouse_control = MOUSE_CONTROL_DEFAULT
+
+    _HIST_FILE = os.path.join(BASE_DIR, "history.json")
+
+    def _load_history(self):
+        try:
+            if os.path.exists(self._HIST_FILE):
+                with open(self._HIST_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    return [{"q": str(x.get("q", "")), "a": str(x.get("a", ""))}
+                            for x in data if isinstance(x, dict)][-HISTORY_MAX:]
+        except Exception:  # noqa: BLE001
+            log.exception("could not load history.json")
+        return []
+
+    def _save_history(self):
+        try:
+            with open(self._HIST_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.history, f)
+        except Exception:  # noqa: BLE001
+            log.exception("could not save history.json")
 
     def update(self, **kwargs):
         with self._lock:
@@ -827,11 +868,13 @@ class State:
             self.history.append({"q": q, "a": a})
             del self.history[:-HISTORY_MAX]
             self.version += 1
+            self._save_history()
 
     def clear_history(self):
         with self._lock:
             self.history = []
             self.version += 1
+            self._save_history()
 
     def snapshot(self):
         with self._lock:
@@ -1178,14 +1221,19 @@ class Controller:
         STATE.update(capture=f"{capture_label}  |  {self.topic} / "
                      f"{self.answer_mode} / {self.engine}",
                      transcript=text, answer="Thinking...")
+        usage = {}
         answer = ask_llm(composed, style=self.style(), engine=self.engine,
-                         history=self.recent_context(),
+                         history=self.recent_context(), usage=usage,
                          on_delta=lambda t: STATE.update(answer=t))
         self.remember(text, answer)
         STATE.add_history(text, answer)
-        STATE.update(status="idle", transcript=text, answer=answer)
-        log.info("answered ok (topic=%s mode=%s engine=%s)", self.topic,
-                 self.answer_mode, self.engine)
+        cap = (f"{capture_label}  |  {self.topic} / {self.answer_mode} / "
+               f"{self.engine}")
+        if usage.get("total"):
+            cap += f"  |  {usage['total']} tokens"
+        STATE.update(status="idle", transcript=text, answer=answer, capture=cap)
+        log.info("answered ok (topic=%s mode=%s engine=%s tokens=%s)",
+                 self.topic, self.answer_mode, self.engine, usage.get("total"))
 
 
 CONTROLLER = Controller()
@@ -1906,6 +1954,21 @@ PHONE_HTML = """<!doctype html>
   .act:active{ filter:brightness(1.15); }
   #answer{ padding:18px 16px 22px; font-size:20px; line-height:1.62;
            white-space:pre-wrap; word-wrap:break-word; min-height:64px; }
+  #answer span{ white-space:pre-wrap; }
+  .head .acts{ margin-left:auto; display:flex; gap:6px; }
+  .acts .act{ margin-left:0; }
+  .act.sm{ padding:6px 9px; }
+  .codeblk{ position:relative; margin:10px 0; }
+  .codeblk pre{ margin:0; padding:13px 14px; background:#0c0f16;
+                border:1px solid var(--border2); border-radius:10px;
+                overflow-x:auto; font-size:14px; line-height:1.5;
+                color:#dbe4f0; white-space:pre;
+                font-family:Consolas,'SF Mono',Menlo,monospace; }
+  .codeblk .copycode{ position:absolute; top:7px; right:7px; font-size:11px;
+                      font-weight:700; color:#c4b5fd; cursor:pointer;
+                      background:rgba(139,92,246,.18);
+                      border:1px solid rgba(139,92,246,.35);
+                      border-radius:7px; padding:3px 9px; }
   .followups{ margin-top:9px; }
   .btn.f{ background:var(--surface2); color:var(--text);
           border:1px solid var(--border2); }
@@ -1967,7 +2030,11 @@ PHONE_HTML = """<!doctype html>
 
     <section class="answer-card">
       <div class="head"><span class="lbl">Answer</span>
-        <button class="act" onclick="copyAnswer()">Copy</button></div>
+        <span class="acts">
+          <button class="act sm" onclick="fontStep(-1)">A-</button>
+          <button class="act sm" onclick="fontStep(1)">A+</button>
+          <button class="act" onclick="copyAnswer()">Copy</button>
+        </span></div>
       <div id="answer">Waiting... use Right Ctrl (talk) or the keyboard on the PC.</div>
     </section>
 
@@ -2107,8 +2174,7 @@ async function elaborate(kind){
   try{ await fetch('/elaborate?name=' + kind, {method:'POST'}); }catch(e){}
   poll();
 }
-async function copyAnswer(){
-  const t = document.getElementById('answer').textContent || '';
+async function copyText(t){
   try{ await navigator.clipboard.writeText(t); }
   catch(e){
     // Fallback for non-HTTPS/older mobile browsers where clipboard API is off.
@@ -2117,6 +2183,35 @@ async function copyAnswer(){
     try{ document.execCommand('copy'); }catch(_){}
     document.body.removeChild(ta);
   }
+}
+async function copyAnswer(){
+  copyText(document.getElementById('answer').textContent || '');
+}
+// Render an answer, turning ```fenced``` blocks into monospace code cards.
+function renderAnswer(el, text){
+  el.innerHTML = '';
+  const t = String(text == null ? '' : text);
+  const parts = t.split('```');
+  if (parts.length < 2){ el.textContent = t; return; }
+  parts.forEach((p, i) => {
+    if (i % 2 === 1){                       // inside a code fence
+      const code = p.replace(/^[a-zA-Z0-9+#.\\-]*\\r?\\n/, '');  // drop lang tag
+      const wrap = document.createElement('div'); wrap.className = 'codeblk';
+      const btn = document.createElement('button'); btn.className = 'copycode';
+      btn.textContent = 'Copy'; btn.onclick = () => copyText(code);
+      const pre = document.createElement('pre'); pre.textContent = code;
+      wrap.appendChild(btn); wrap.appendChild(pre); el.appendChild(wrap);
+    } else if (p){
+      const span = document.createElement('span'); span.textContent = p;
+      el.appendChild(span);
+    }
+  });
+}
+let ansFont = parseInt(localStorage.getItem('ansFont') || '20', 10);
+function applyFont(){ document.getElementById('answer').style.fontSize = ansFont + 'px'; }
+function fontStep(d){
+  ansFont = Math.max(14, Math.min(34, ansFont + d * 2));
+  localStorage.setItem('ansFont', ansFont); applyFont();
 }
 async function clearHistory(){
   try{ await fetch('/clear', {method:'POST'}); }catch(e){}
@@ -2130,7 +2225,7 @@ function renderHistory(h){
     const q = document.createElement('div'); q.className = 'hq';
     q.textContent = h[i].q;
     const a = document.createElement('div'); a.className = 'ha';
-    a.textContent = h[i].a;
+    renderAnswer(a, h[i].a);
     d.appendChild(q); d.appendChild(a); box.appendChild(d);
   }
   document.getElementById('hlabel').style.display = h.length ? '' : 'none';
@@ -2158,11 +2253,12 @@ async function poll(){
       last = s.version;
       document.getElementById('capture').textContent = s.capture || 'Nothing yet.';
       document.getElementById('transcript').textContent = s.transcript || '-';
-      document.getElementById('answer').textContent = s.answer || 'Waiting...';
+      renderAnswer(document.getElementById('answer'), s.answer || 'Waiting...');
       renderHistory(s.history || []);
     }
   }catch(e){}
 }
+applyFont();
 setInterval(poll, 400);
 poll();
 </script>

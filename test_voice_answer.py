@@ -58,7 +58,8 @@ class FakeOllama(BaseHTTPRequestHandler):
         for piece in ("Hello", " world", "!"):
             line = json.dumps({"message": {"content": piece}}) + "\n"
             self.wfile.write(line.encode())
-        done = json.dumps({"done": True, "message": {"content": ""}}) + "\n"
+        done = json.dumps({"done": True, "message": {"content": ""},
+                           "prompt_eval_count": 12, "eval_count": 8}) + "\n"
         self.wfile.write(done.encode())
 
 
@@ -87,6 +88,9 @@ class FakeSSE(BaseHTTPRequestHandler):
         for piece in ("Hi", " there"):
             data = {"choices": [{"delta": {"content": piece}}]}
             self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
+        usage = {"choices": [], "usage": {"prompt_tokens": 5,
+                 "completion_tokens": 3, "total_tokens": 8}}
+        self.wfile.write(f"data: {json.dumps(usage)}\n\n".encode())
         self.wfile.write(b"data: [DONE]\n\n")
 
 
@@ -464,6 +468,11 @@ class TestOllamaClient(unittest.TestCase):
         self.assertEqual(p["messages"], [])
         self.assertEqual(p["keep_alive"], va.OLLAMA_KEEP_ALIVE)
 
+    def test_usage_captured(self):
+        u = {}
+        va.ask_llm("hi", engine="offline", usage=u)
+        self.assertEqual(u.get("total"), 20)   # 12 prompt + 8 completion
+
 
 class TestOnlineClient(unittest.TestCase):
     def setUp(self):
@@ -479,9 +488,12 @@ class TestOnlineClient(unittest.TestCase):
 
     def test_sse_streaming(self):
         deltas = []
-        ans = va.ask_llm("hello", engine="online", on_delta=deltas.append)
+        u = {}
+        ans = va.ask_llm("hello", engine="online", on_delta=deltas.append,
+                         usage=u)
         self.assertEqual(ans, "Hi there")
         self.assertEqual(deltas, ["Hi", "Hi there"])
+        self.assertEqual(u.get("total"), 8)   # usage chunk parsed
         p = FakeSSE.last_payload
         self.assertEqual(p["temperature"], va.LLM_TEMPERATURE)
         if va.MAX_ANSWER_TOKENS > 0:
@@ -803,6 +815,13 @@ class TestWebEndpoints(unittest.TestCase):
         self.assertIn("clearHistory", html)
         self.assertIn("checkConn", html)
 
+    def test_code_and_font_ui_present(self):
+        html = requests.get(self.url + "/", timeout=5).text
+        self.assertIn("renderAnswer", html)   # code-fence rendering
+        self.assertIn("codeblk", html)         # code block styling
+        self.assertIn("fontStep", html)        # font-size control
+
+
     def test_check_endpoint(self):
         r = requests.post(self.url + "/check", timeout=15)
         self.assertTrue(r.json()["ok"])
@@ -818,6 +837,33 @@ class TestWebEndpoints(unittest.TestCase):
     def test_mute_ui_present(self):
         html = requests.get(self.url + "/", timeout=5).text
         self.assertIn("toggleMute", html)
+
+
+class TestPersistentHistory(unittest.TestCase):
+    """History is saved to disk and reloaded on a fresh State."""
+
+    def test_save_and_load_roundtrip(self):
+        import tempfile
+        tmp = os.path.join(tempfile.gettempdir(), "va_hist_test.json")
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        old = va.State._HIST_FILE
+        va.State._HIST_FILE = tmp
+        try:
+            s1 = va.State()
+            s1.add_history("q1", "a1")
+            s1.add_history("q2", "a2")
+            self.assertTrue(os.path.exists(tmp))
+            s2 = va.State()  # fresh instance loads from disk
+            hist = s2.snapshot()["history"]
+            self.assertEqual([h["q"] for h in hist], ["q1", "q2"])
+            s2.clear_history()
+            s3 = va.State()
+            self.assertEqual(s3.snapshot()["history"], [])
+        finally:
+            va.State._HIST_FILE = old
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
 
 class TestLanguageTopics(unittest.TestCase):

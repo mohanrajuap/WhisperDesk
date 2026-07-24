@@ -219,6 +219,17 @@ The **Answer** on the phone also has follow-up buttons — **Example**, **Explai
 more**, and **Simpler** — that re-ask the last question for a worked example, a
 fuller explanation, or a beginner-friendly version.
 
+More phone niceties:
+- **Code blocks** — commands, code, and SQL render in a monospace card with
+  their own **Copy** button; explanation stays as normal prose.
+- **A− / A+** buttons resize the answer text (remembered on that device).
+- **History persists** across restarts (saved to `history.json`, git-ignored).
+- The capture line shows the **token count** for each answer (both engines), so
+  you can see your usage.
+
+The log rotates automatically, and a typo'd key in `config.json` is now logged
+as a warning (previously it was silently ignored).
+
 The log file (`voice_answer.log`) now rotates automatically (1 MB × 3), so it
 never grows without bound.
 - `ollama_keep_alive` — how long Ollama keeps the model loaded in RAM after an

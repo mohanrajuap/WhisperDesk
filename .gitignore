@@ -4,7 +4,9 @@ __pycache__/
 
 # Runtime artifacts (may contain personal transcripts / local network info)
 voice_answer.log
+voice_answer.log.*
 PHONE_URL.txt
+history.json
 
 # Local config holds the private API key — keep it out of the repo
 config.json
