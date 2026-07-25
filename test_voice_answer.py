@@ -303,6 +303,36 @@ class TestScreenshotOCR(unittest.TestCase):
         self.assertEqual(arr.ndim, 3)
         self.assertEqual(arr.shape[2], 3)
 
+    def test_reading_indicator_in_page(self):
+        # The scanning indicator element + wiring is present.
+        self.assertIn('id="scan"', va.PHONE_HTML)
+        self.assertIn("status === 'reading'", va.PHONE_HTML)
+        self.assertIn("READING SCREEN", va.PHONE_HTML)
+
+
+class TestLivePreserved(unittest.TestCase):
+    """Manual answer actions must not stop live mode."""
+
+    def tearDown(self):
+        va.LIVE.active = False
+        va.CONTROLLER.mode = "idle"
+        va.CONTROLLER.busy = False
+
+    def test_action_start_keeps_live_mode(self):
+        va.LIVE.active = True
+        self.assertTrue(va.CONTROLLER._action_start())
+        self.assertEqual(va.CONTROLLER.mode, "live")   # not reset to idle
+
+    def test_action_end_restores_live(self):
+        va.LIVE.active = True
+        va.CONTROLLER._action_end(True)
+        self.assertEqual(va.STATE.snapshot()["mode"], "live")
+
+    def test_action_idle_when_not_live(self):
+        va.LIVE.active = False
+        self.assertFalse(va.CONTROLLER._action_start())
+        self.assertEqual(va.CONTROLLER.mode, "idle")
+
 
 class TestTopicVocab(unittest.TestCase):
     """Topic-aware Whisper vocabulary."""

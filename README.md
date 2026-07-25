@@ -386,6 +386,10 @@ screen without retyping it.
   the transcript so you can see what was read.
 - The model is told the text came from OCR (so it tolerates OCR errors and extra
   on-screen text).
+- Works **during live mode** without stopping it - live keeps listening, and you
+  can mute/unmute and screenshot while it runs. A scanning indicator (and a
+  "READING SCREEN" badge) shows on the phone while the screen is being read,
+  just like the equalizer shows while voice is heard.
 
 ### Live mode (continuous)
 

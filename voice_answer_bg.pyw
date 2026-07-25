@@ -1171,6 +1171,20 @@ class Controller:
         finally:
             self.busy = False
 
+    def _action_start(self):
+        """Begin a manual answer action, preserving live mode if it's on.
+        Returns True when live mode is active (restore it afterwards)."""
+        live = LIVE.active
+        self.mode = "live" if live else "idle"
+        return live
+
+    def _action_end(self, live):
+        # Reset busy and, if live mode was running, put the UI back to
+        # 'live - listening' so a screenshot/text answer doesn't stop it.
+        self.busy = False
+        if live:
+            STATE.update(mode="live", status="idle")
+
     # ---- screenshot OCR ----
     def answer_screenshot(self):
         """Capture the PC screen, OCR it to text, and answer that."""
@@ -1180,10 +1194,10 @@ class Controller:
                              "please wait.")
                 return
             self.busy = True
-        self.mode = "idle"
-        STATE.update(status="processing", mode="idle",
+        live = self._action_start()
+        STATE.update(status="reading", mode=self.mode,
                      capture="screenshot -> OCR", answer="Reading the screen...")
-        log.info("screenshot OCR requested")
+        log.info("screenshot OCR requested (live=%s)", live)
         try:
             text = ocr_image(grab_screen()).strip()
             if len(text) > SCREENSHOT_MAX_CHARS:
@@ -1192,6 +1206,7 @@ class Controller:
                 STATE.update(status="idle", transcript="",
                              answer="No readable text found on the screen.")
                 return
+            STATE.update(status="processing")   # OCR done, asking the model
             self._answer(text, "screenshot OCR", source="screen")
         except requests.exceptions.ConnectionError:
             STATE.update(status="idle",
@@ -1200,7 +1215,7 @@ class Controller:
             log.exception("screenshot OCR failed")
             STATE.update(status="idle", answer=f"Screenshot error: {e}")
         finally:
-            self.busy = False
+            self._action_end(live)
 
     # ---- text ----
     def answer_text(self, text):
@@ -1211,8 +1226,8 @@ class Controller:
                              "please wait and send again.")
                 return
             self.busy = True
-        self.mode = "idle"
-        STATE.update(status="processing", mode="idle")
+        live = self._action_start()
+        STATE.update(status="processing", mode=self.mode)
         log.info("text input -> %d chars (topic=%s, mode=%s)", len(text),
                  self.topic, self.answer_mode)
         try:
@@ -1224,7 +1239,7 @@ class Controller:
             log.exception("text answer failed")
             STATE.update(status="idle", answer=f"Error: {e}")
         finally:
-            self.busy = False
+            self._action_end(live)
 
     def elaborate(self, kind):
         """Re-ask the last question asking the model to expand: a worked
@@ -1253,8 +1268,8 @@ class Controller:
                              "please wait.")
                 return
             self.busy = True
-        self.mode = "idle"
-        STATE.update(status="processing", mode="idle")
+        live = self._action_start()
+        STATE.update(status="processing", mode=self.mode)
         log.info("elaborate=%s (topic=%s)", kind, self.topic)
         try:
             self._answer(q, "elaborate: " + kind, source=self.last_source,
@@ -1266,7 +1281,7 @@ class Controller:
             log.exception("elaborate failed")
             STATE.update(status="idle", answer=f"Error: {e}")
         finally:
-            self.busy = False
+            self._action_end(live)
 
     def reask(self):
         """Re-send the last question to the model with the currently selected
@@ -1282,8 +1297,8 @@ class Controller:
                              "please wait.")
                 return
             self.busy = True
-        self.mode = "idle"
-        STATE.update(status="processing", mode="idle")
+        live = self._action_start()
+        STATE.update(status="processing", mode=self.mode)
         log.info("re-ask (topic=%s mode=%s engine=%s)", self.topic,
                  self.answer_mode, self.engine)
         try:
@@ -1295,7 +1310,7 @@ class Controller:
             log.exception("re-ask failed")
             STATE.update(status="idle", answer=f"Error: {e}")
         finally:
-            self.busy = False
+            self._action_end(live)
 
     # ---- shared ----
     def _answer(self, text, capture_label, source="voice", extra=""):
@@ -1557,6 +1572,19 @@ class LiveEngine:
             log.exception("live reconnect failed; will retry")
 
     def _process(self, raw, ch, rate):
+        # Skip this utterance if a manual action (screenshot / text / re-ask)
+        # is answering, so they don't clobber each other. Hold busy for the
+        # whole utterance so a manual action can't start mid-answer either.
+        with CONTROLLER._lock:
+            if CONTROLLER.busy:
+                return
+            CONTROLLER.busy = True
+        try:
+            self._process_locked(raw, ch, rate)
+        finally:
+            CONTROLLER.busy = False
+
+    def _process_locked(self, raw, ch, rate):
         raw, ch, rate = downmix_for_whisper(raw, ch, rate)
         raw = normalize_pcm(raw)
         path = os.path.join(tempfile.gettempdir(),
@@ -2049,6 +2077,16 @@ PHONE_HTML = """<!doctype html>
   @keyframes eq{ 0%,100%{ height:6px; } 50%{ height:24px; } }
   @media (prefers-reduced-motion: reduce){ .wave.on span{ animation:none;
                                                           height:14px; } }
+  /* Screenshot-in-progress scanner. */
+  .scan{ margin-left:12px; width:30px; height:22px; border-radius:5px; flex:none;
+         border:1px solid var(--border2); position:relative; overflow:hidden;
+         opacity:0; transition:opacity .2s ease; }
+  .scan.on{ opacity:1; }
+  .scan::after{ content:''; position:absolute; left:0; right:0; top:-3px;
+                height:3px; box-shadow:0 0 8px var(--accent);
+                background:linear-gradient(90deg,transparent,var(--accent),transparent);
+                animation:scanmove 1.05s ease-in-out infinite; }
+  @keyframes scanmove{ 0%{ top:-3px; } 50%{ top:20px; } 100%{ top:-3px; } }
 
   .panel{ background:var(--surface); border:1px solid var(--border); border-radius:18px;
           padding:12px; display:flex; flex-direction:column; gap:9px;
@@ -2137,6 +2175,7 @@ PHONE_HTML = """<!doctype html>
   <header>
     <span class="brand"><span class="logo"><svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="9" y="2.5" width="6" height="12" rx="3" fill="#fff"/><path d="M6 11a6 6 0 0 0 12 0" stroke="#fff" stroke-width="1.9" fill="none" stroke-linecap="round"/><path d="M12 17.5V21" stroke="#fff" stroke-width="1.9" stroke-linecap="round"/></svg></span>Voice Answer</span>
     <div id="wave" class="wave"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+    <div id="scan" class="scan"></div>
     <span id="badge" class="badge">idle</span>
   </header>
 
@@ -2199,6 +2238,7 @@ let builtTopics = '';
 let modesBuilt = false;
 let enginesBuilt = false;
 function labelFor(s){
+  if (s.status === 'reading') return ['READING SCREEN','processing'];
   if (s.mode === 'live')
     return [s.status === 'processing' ? 'LIVE - answering' : 'LIVE - listening',
             'voice'];
@@ -2382,6 +2422,7 @@ async function poll(){
     // time Live mode is on (it keeps listening even while answering).
     const hearing = (s.mode === 'voice') || (s.mode === 'live');
     document.getElementById('wave').classList.toggle('on', hearing);
+    document.getElementById('scan').classList.toggle('on', s.status === 'reading');
     const mb = document.getElementById('mutebtn');
     mb.textContent = s.muted ? 'Unmute' : 'Mute';
     mb.classList.toggle('muted', s.muted);
