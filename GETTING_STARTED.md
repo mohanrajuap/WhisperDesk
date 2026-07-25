@@ -69,7 +69,7 @@ created next to the app. Everything is configured there.
   "engine": "online",
   "online_api_url": "https://api.deepseek.com/v1/chat/completions",
   "online_api_key": "YOUR-KEY-HERE",
-  "online_model": "deepseek-chat",
+  "online_model": "deepseek-v4-flash",
   ```
   (For OpenAI/Gemini/Grok, change the URL and model to that provider's.)
   Save and restart the app (use the **Restart** button).

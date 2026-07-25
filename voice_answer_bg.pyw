@@ -1048,9 +1048,16 @@ class Controller:
         if source == "text":
             label = "Question (typed, exact)"
         elif source == "screen":
-            label = ("Text read from a screenshot via OCR (may contain OCR "
-                     "errors or extra on-screen text). Answer the question or "
-                     "task it contains")
+            label = (
+                "The text below was captured from a full-screen screenshot via "
+                "OCR, so most of it is unrelated interface noise (browser tabs, "
+                "bookmarks, URLs, clocks, weather, ads, notifications, stats, "
+                "menu items, file names). Find the ONE actual question, coding "
+                "problem, or task in it and answer ONLY that - ignore all the "
+                "surrounding UI text. Do not summarize or comment on the other "
+                "on-screen content. If there is no clear question or task, "
+                "reply briefly that you couldn't find one. OCR may have small "
+                "errors; infer the intended wording.\n\nCaptured screen text")
         else:
             label = "Question (from speech recognition, may be imperfect)"
         parts = []
