@@ -303,6 +303,25 @@ class TestScreenshotOCR(unittest.TestCase):
         self.assertEqual(arr.ndim, 3)
         self.assertEqual(arr.shape[2], 3)
 
+    def test_monitor_selection(self):
+        old = va.CONTROLLER.screenshot_monitor
+        try:
+            # 0 (all) is always valid; picking it must stick and be in snapshot.
+            va.CONTROLLER.set_screenshot_monitor(0)
+            self.assertEqual(va.CONTROLLER.screenshot_monitor, 0)
+            snap = va.STATE.snapshot()
+            self.assertEqual(snap["screenshot_monitor"], 0)
+            self.assertIn("monitors", snap)
+            # An out-of-range monitor is ignored (kept at previous value).
+            va.CONTROLLER.set_screenshot_monitor(va.MONITOR_COUNT + 5)
+            self.assertEqual(va.CONTROLLER.screenshot_monitor, 0)
+        finally:
+            va.CONTROLLER.set_screenshot_monitor(old)
+
+    def test_monitor_ui_present(self):
+        self.assertIn('id="monitor"', va.PHONE_HTML)
+        self.assertIn("syncMonitors", va.PHONE_HTML)
+
     def test_reading_indicator_in_page(self):
         # The scanning indicator element + wiring is present.
         self.assertIn('id="scan"', va.PHONE_HTML)

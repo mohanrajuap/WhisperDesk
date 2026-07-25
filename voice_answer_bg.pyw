@@ -258,6 +258,10 @@ DEFAULT_CONFIG = {
     "context_turns": 1,           # previous Q&A pairs sent for follow-ups
     "history_max": 20,            # answers kept in the phone History list
     "screenshot_max_chars": 4000,  # cap OCR text sent to the model
+    # Which monitor "Screenshot -> Ask" captures: 1 = primary (desktop 1),
+    # 2 = second (desktop 2), etc.; 0 = all monitors combined. Also selectable
+    # live from the phone / PC window.
+    "screenshot_monitor": 1,
     # Mouse mute control: when enabled, a mouse button mutes audio to the
     # model and another unmutes it. When disabled, those buttons behave
     # normally. Button names: left, right, middle, x (side-back), x2 (side-fwd).
@@ -382,6 +386,22 @@ _CORRECTIONS = [
 CONTEXT_TURNS = max(0, int(CFG.get("context_turns", 1)))
 HISTORY_MAX = max(0, int(CFG.get("history_max", 20)))
 SCREENSHOT_MAX_CHARS = max(200, int(CFG.get("screenshot_max_chars", 4000)))
+SCREENSHOT_MONITOR = int(CFG.get("screenshot_monitor", 1))
+
+
+def _detect_monitor_count():
+    if _mss is None:
+        return 1
+    try:
+        with _mss.mss() as s:
+            return max(1, len(s.monitors) - 1)   # index 0 is the virtual union
+    except Exception:  # noqa: BLE001
+        return 1
+
+
+MONITOR_COUNT = _detect_monitor_count()
+if not (0 <= SCREENSHOT_MONITOR <= MONITOR_COUNT):
+    SCREENSHOT_MONITOR = 1
 
 MOUSE_CONTROL_DEFAULT = bool(CFG.get("mouse_control", False))
 MOUSE_MUTE_BTN = str(CFG.get("mouse_mute_button", "x"))
@@ -655,13 +675,19 @@ class Transcriber:
         return text
 
 
-def grab_screen():
-    """Capture the primary monitor as an RGB numpy image."""
+def grab_screen(monitor=None):
+    """Capture a monitor as an RGB numpy image. monitor: 1 = primary,
+    2 = second, ...; 0 = all monitors combined. Defaults to the configured one.
+    An out-of-range value falls back to the primary monitor."""
     if _mss is None or np is None:
         raise RuntimeError("Screenshot needs the 'mss' package "
                            "(pip install mss).")
+    idx = SCREENSHOT_MONITOR if monitor is None else int(monitor)
     with _mss.mss() as sct:
-        shot = sct.grab(sct.monitors[1])   # [1] = primary monitor
+        mons = sct.monitors
+        if not (0 <= idx < len(mons)):
+            idx = 1 if len(mons) > 1 else 0
+        shot = sct.grab(mons[idx])
     return np.frombuffer(shot.rgb, dtype=np.uint8).reshape(
         shot.height, shot.width, 3)
 
@@ -878,6 +904,7 @@ class State:
         self.history = self._load_history()  # persists across restarts
         self.muted = False        # when True, audio is not sent to the model
         self.mouse_control = MOUSE_CONTROL_DEFAULT
+        self.screenshot_monitor = SCREENSHOT_MONITOR
 
     _HIST_FILE = os.path.join(BASE_DIR, "history.json")
 
@@ -934,6 +961,8 @@ class State:
                 "transcript": self.transcript, "answer": self.answer,
                 "history": [dict(h) for h in self.history],
                 "muted": self.muted, "mouse_control": self.mouse_control,
+                "screenshot_monitor": self.screenshot_monitor,
+                "monitors": MONITOR_COUNT,
             }
 
 
@@ -968,6 +997,7 @@ class Controller:
         self.context = []  # last (question, answer) pairs for follow-ups
         self.muted = False
         self.mouse_control = MOUSE_CONTROL_DEFAULT
+        self.screenshot_monitor = SCREENSHOT_MONITOR
         self.last_question = ""    # for re-asking with a different topic
         self.last_source = "voice"
 
@@ -1021,6 +1051,16 @@ class Controller:
             self.topic = name
             STATE.update(topic=name)
             log.info("topic set: %s", name)
+
+    def set_screenshot_monitor(self, n):
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            return
+        if 0 <= n <= MONITOR_COUNT:      # 0 = all, 1..N = specific screen
+            self.screenshot_monitor = n
+            STATE.update(screenshot_monitor=n)
+            log.info("screenshot monitor set: %s", n)
 
     def set_answer_mode(self, name):
         if name in ANSWER_MODES:
@@ -1199,7 +1239,7 @@ class Controller:
                      capture="screenshot -> OCR", answer="Reading the screen...")
         log.info("screenshot OCR requested (live=%s)", live)
         try:
-            text = ocr_image(grab_screen()).strip()
+            text = ocr_image(grab_screen(self.screenshot_monitor)).strip()
             if len(text) > SCREENSHOT_MAX_CHARS:
                 text = text[:SCREENSHOT_MAX_CHARS]
             if not text:
@@ -2191,7 +2231,10 @@ PHONE_HTML = """<!doctype html>
         <select id="engine" onchange="setEngine()"></select>
       </div>
       <button id="reaskbtn" class="btn" onclick="reask()">Re-ask last question with this topic</button>
-      <button id="shotbtn" class="btn" onclick="screenshot()">Screenshot the PC screen &rarr; ask</button>
+      <div class="row">
+        <select id="monitor" onchange="setMonitor()" style="display:none"></select>
+        <button id="shotbtn" class="btn" onclick="screenshot()">Screenshot the PC screen &rarr; ask</button>
+      </div>
       <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
       <div class="row">
         <button id="checkbtn" class="btn" onclick="checkConn()">Check connections</button>
@@ -2234,6 +2277,7 @@ PHONE_HTML = """<!doctype html>
 <script>
 let last = -1;
 let rolesBuilt = false;
+let monitorsBuilt = false;
 let builtTopics = '';
 let modesBuilt = false;
 let enginesBuilt = false;
@@ -2346,6 +2390,30 @@ async function screenshot(){
   try{ await fetch('/screenshot', {method:'POST'}); }catch(e){}
   poll();
 }
+function syncMonitors(s){
+  const sel = document.getElementById('monitor');
+  const cnt = s.monitors || 1;
+  if (!monitorsBuilt){
+    if (cnt > 1){                       // only useful with 2+ screens
+      sel.innerHTML = '';
+      for (let i = 1; i <= cnt; i++){
+        const o = document.createElement('option');
+        o.value = i; o.textContent = 'Screen ' + i; sel.appendChild(o);
+      }
+      const a = document.createElement('option');
+      a.value = 0; a.textContent = 'All screens'; sel.appendChild(a);
+      sel.style.display = '';
+    }
+    monitorsBuilt = true;
+  }
+  if (document.activeElement !== sel && s.screenshot_monitor != null)
+    sel.value = s.screenshot_monitor;
+}
+async function setMonitor(){
+  const sel = document.getElementById('monitor');
+  try{ await fetch('/monitor?name=' + encodeURIComponent(sel.value),
+                   {method:'POST'}); }catch(e){}
+}
 async function elaborate(kind){
   const msg = {example:'Getting a worked example...',
                explain:'Getting a full explanation...',
@@ -2428,6 +2496,7 @@ async function poll(){
     mb.classList.toggle('muted', s.muted);
     syncRoles(s);
     syncTopics(s);
+    syncMonitors(s);
     syncModes(s);
     syncEngine(s);
     if (s.version !== last){
@@ -2522,6 +2591,10 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=CONTROLLER.answer_screenshot,
                              daemon=True).start()
             self._send(200, json.dumps({"ok": True}), "application/json")
+        elif self.path.startswith("/monitor"):
+            CONTROLLER.set_screenshot_monitor(name)
+            self._send(200, json.dumps({"ok": True, "screenshot_monitor":
+                       CONTROLLER.screenshot_monitor}), "application/json")
         else:
             self._send(404, "not found", "text/plain")
 
@@ -2619,6 +2692,14 @@ class ControlWindow:
                       CONTROLLER.set_answer_mode)
         self._opt_row("Engine", self.engine_var, ENGINE_NAMES,
                       CONTROLLER.set_engine)
+        self.monitor_var = None
+        if MONITOR_COUNT > 1:      # only with 2+ screens
+            self.monitor_var = tk.StringVar(
+                value=self._mon_label(CONTROLLER.screenshot_monitor))
+            labels = ([f"Screen {i}" for i in range(1, MONITOR_COUNT + 1)]
+                      + ["All screens"])
+            self._opt_row("Screen", self.monitor_var, labels,
+                          self._set_monitor_label)
 
         self.button = self._btn(self.root, "Loading model...",
                                 CONTROLLER.toggle, UI_SURFACE, UI_MUTED)
@@ -2717,6 +2798,13 @@ class ControlWindow:
         if CONTROLLER.ready and not CONTROLLER.busy:
             threading.Thread(target=CONTROLLER.answer_screenshot,
                              daemon=True).start()
+
+    def _mon_label(self, n):
+        return "All screens" if n == 0 else f"Screen {n}"
+
+    def _set_monitor_label(self, label):
+        n = 0 if label.startswith("All") else int(label.split()[-1])
+        CONTROLLER.set_screenshot_monitor(n)
 
     def _toggle_mouse(self):
         want = self.mouse_var.get()
@@ -2826,6 +2914,10 @@ class ControlWindow:
             self.amode_var.set(snap["answer_mode"])
         if self.engine_var.get() != snap["engine"]:
             self.engine_var.set(snap["engine"])
+        if self.monitor_var is not None:
+            want = self._mon_label(snap.get("screenshot_monitor", 1))
+            if self.monitor_var.get() != want:
+                self.monitor_var.set(want)
         # Live button reflects live state everywhere.
         if mode == "live":
             self.live_button.config(text="Stop Live", bg=UI_RED, fg="white",

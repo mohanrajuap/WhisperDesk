@@ -382,6 +382,10 @@ screen without retyping it.
 
 - Needs two optional packages (already in `requirements.txt`):
   `pip install mss rapidocr-onnxruntime` (offline, no external Tesseract).
+- **Which screen** it captures is set by `screenshot_monitor` (1 = primary /
+  desktop 1, 2 = second / desktop 2, ...; 0 = all screens combined). With 2+
+  monitors a **Screen** selector also appears on the phone and PC window, so you
+  can switch which desktop is captured without editing config.
 - The OCR text is capped by `screenshot_max_chars` (default 4000) and shown as
   the transcript so you can see what was read.
 - The model is told the text came from OCR (so it tolerates OCR errors and extra
