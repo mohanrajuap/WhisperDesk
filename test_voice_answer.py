@@ -1010,6 +1010,185 @@ class TestConfig(unittest.TestCase):
         self.assertGreaterEqual(va.HISTORY_MAX, 0)
 
 
+class TestEndpointRouting(unittest.TestCase):
+    """Every POST endpoint routes to the right controller action (mocked, so
+    no real screenshots / audio / API calls happen)."""
+
+    def setUp(self):
+        self.srv, self.url = serve(va.Handler)
+
+    def tearDown(self):
+        self.srv.shutdown()
+
+    def _post(self, path):
+        return requests.post(self.url + path, timeout=5)
+
+    def test_role(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "set_role") as f:
+            self.assertTrue(self._post("/role?name=Support").json()["ok"])
+        f.assert_called_once_with("Support")
+
+    def test_mode(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "set_answer_mode") as f:
+            self.assertTrue(self._post("/mode?name=Study").json()["ok"])
+        f.assert_called_once_with("Study")
+
+    def test_engine(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "set_engine") as f:
+            self.assertTrue(self._post("/engine?name=offline").json()["ok"])
+        f.assert_called_once_with("offline")
+
+    def test_monitor(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "set_screenshot_monitor") as f:
+            self.assertTrue(self._post("/monitor?name=2").json()["ok"])
+        f.assert_called_once_with("2")
+
+    def test_live(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "toggle_live") as f:
+            self.assertTrue(self._post("/live").json()["ok"])
+        f.assert_called_once()
+
+    def test_mousecontrol(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "set_mouse_control",
+                               return_value=True) as f:
+            self.assertTrue(self._post("/mousecontrol").json()["ok"])
+        f.assert_called_once()
+
+    def test_reask(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "reask") as f:
+            self.assertTrue(self._post("/reask").json()["ok"])
+            time.sleep(0.15)                 # runs in a thread
+        f.assert_called()
+
+    def test_elaborate(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "elaborate") as f:
+            self.assertTrue(self._post("/elaborate?name=example").json()["ok"])
+            time.sleep(0.15)
+        f.assert_called_with("example")
+
+    def test_screenshot(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "answer_screenshot") as f:
+            self.assertTrue(self._post("/screenshot").json()["ok"])
+            time.sleep(0.15)
+        f.assert_called()
+
+
+class TestSnapshotContract(unittest.TestCase):
+    """The state snapshot must always carry every field the UIs read."""
+
+    def test_all_keys_present(self):
+        s = va.STATE.snapshot()
+        for key in ("version", "mode", "status", "role", "roles", "topic",
+                    "topics", "answer_mode", "answer_modes", "engine",
+                    "engines", "capture", "transcript", "answer", "history",
+                    "muted", "mouse_control", "screenshot_monitor", "monitors"):
+            self.assertIn(key, s, key)
+
+    def test_types_sane(self):
+        s = va.STATE.snapshot()
+        self.assertIsInstance(s["roles"], list)
+        self.assertIsInstance(s["topics"], list)
+        self.assertIsInstance(s["history"], list)
+        self.assertIsInstance(s["muted"], bool)
+        self.assertIsInstance(s["monitors"], int)
+
+
+class TestConfigConsistency(unittest.TestCase):
+    """Guard against config drift that would break topic/role/vocab wiring."""
+
+    def test_roles_reference_existing_topics(self):
+        for role, topics in va.ROLES.items():
+            for t in topics:
+                self.assertIn(t, va.TOPICS, f"{role}: {t}")
+
+    def test_default_topic_in_default_role(self):
+        self.assertIn(va.DEFAULT_TOPIC, va.ROLES[va.DEFAULT_ROLE])
+
+    def test_defaults_valid(self):
+        self.assertIn(va.DEFAULT_ROLE, va.ROLES)
+        self.assertIn(va.DEFAULT_ANSWER_MODE, va.ANSWER_MODES)
+        self.assertIn(va.DEFAULT_ENGINE, va.ENGINE_NAMES)
+
+    def test_topic_vocab_keys_are_real_topics(self):
+        for t in va.TOPIC_VOCAB:
+            self.assertIn(t, va.TOPICS, t)
+
+    def test_every_topic_context_is_str(self):
+        for name, ctx in va.TOPICS.items():
+            self.assertIsInstance(ctx, str, name)
+
+
+class TestLevelWord(unittest.TestCase):
+    def test_buckets(self):
+        self.assertEqual(va.level_word(None), "unknown")
+        self.assertIn("SILENT", va.level_word(100))
+        self.assertEqual(va.level_word(2000), "quiet")
+        self.assertEqual(va.level_word(10000), "good")
+
+
+class TestAskLlmHistory(unittest.TestCase):
+    def setUp(self):
+        self.srv, url = serve(FakeOllama)
+        self._u = va.OLLAMA_URL
+        va.OLLAMA_URL = url
+
+    def tearDown(self):
+        va.OLLAMA_URL = self._u
+        self.srv.shutdown()
+
+    def test_history_message_order(self):
+        va.ask_llm("now", engine="offline",
+                   history=[("q1", "a1"), ("q2", "a2")])
+        msgs = FakeOllama.last_payload["messages"]
+        self.assertEqual([m["role"] for m in msgs],
+                         ["system", "user", "assistant", "user",
+                          "assistant", "user"])
+        self.assertEqual(msgs[-1]["content"], "now")
+        self.assertEqual(msgs[1]["content"], "q1")
+
+
+class TestAnswerTextEndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.srv, url = serve(FakeOllama)
+        self._u, self._e = va.OLLAMA_URL, va.CONTROLLER.engine
+        va.OLLAMA_URL = url
+        va.CONTROLLER.engine = "offline"
+        va.CONTROLLER.busy = False
+        va.STATE.history = []
+
+    def tearDown(self):
+        va.OLLAMA_URL = self._u
+        va.CONTROLLER.engine = self._e
+        va.STATE.history = []
+
+    def test_answer_text_produces_answer_and_history(self):
+        va.CONTROLLER.answer_text("what is a pointer")
+        snap = va.STATE.snapshot()
+        self.assertEqual(snap["answer"], "Hello world!")   # FakeOllama reply
+        self.assertEqual(snap["history"][-1]["q"], "what is a pointer")
+        self.assertFalse(va.CONTROLLER.busy)               # released
+
+
+class TestUnreachableEngine(unittest.TestCase):
+    def test_ollama_unreachable_raises_requestexception(self):
+        old = va.OLLAMA_URL
+        va.OLLAMA_URL = "http://127.0.0.1:9/api/chat"   # nothing listening
+        try:
+            with self.assertRaises(requests.exceptions.RequestException):
+                va.ask_llm("x", engine="offline")
+        finally:
+            va.OLLAMA_URL = old
+
+
 class TestRealOllama(unittest.TestCase):
     """End-to-end against a real local Ollama, if one is running."""
 
