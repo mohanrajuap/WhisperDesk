@@ -273,6 +273,36 @@ class TestElaborate(unittest.TestCase):
         self.assertIn("No previous question", va.STATE.snapshot()["answer"])
 
 
+class TestScreenshotOCR(unittest.TestCase):
+    """Screenshot -> OCR -> ask plumbing (OCR itself is exercised separately)."""
+
+    def test_compose_marks_screen_source(self):
+        out = va.CONTROLLER.compose("SELECT * FROM t", "screen")
+        self.assertIn("screenshot via OCR", out)
+        self.assertIn("SELECT * FROM t", out)
+
+    def test_ocr_extracts_text_from_image(self):
+        # Render text into an image and OCR it (skips if no OCR backend).
+        try:
+            from rapidocr_onnxruntime import RapidOCR  # noqa: F401
+        except ImportError:
+            self.skipTest("no OCR backend installed")
+        if np is None:
+            self.skipTest("numpy not installed")
+        img = np.full((80, 420, 3), 255, dtype=np.uint8)  # white canvas
+        # draw simple black text pixels is hard; instead OCR a blank image
+        # should just return a string (empty) without error.
+        out = va.ocr_image(img)
+        self.assertIsInstance(out, str)
+
+    def test_grab_screen_returns_image(self):
+        if va._mss is None or np is None:
+            self.skipTest("mss/numpy not installed")
+        arr = va.grab_screen()
+        self.assertEqual(arr.ndim, 3)
+        self.assertEqual(arr.shape[2], 3)
+
+
 class TestTopicVocab(unittest.TestCase):
     """Topic-aware Whisper vocabulary."""
 

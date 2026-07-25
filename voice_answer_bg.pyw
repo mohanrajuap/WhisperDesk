@@ -46,6 +46,12 @@ try:
 except ImportError:
     np = None
 
+try:
+    import mss as _mss           # optional: screen capture for screenshot OCR
+except ImportError:
+    _mss = None
+_RAPIDOCR = None                 # lazily created OCR engine
+
 # --------------------------- paths & logging ------------------------------- #
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -251,6 +257,7 @@ DEFAULT_CONFIG = {
     },
     "context_turns": 1,           # previous Q&A pairs sent for follow-ups
     "history_max": 20,            # answers kept in the phone History list
+    "screenshot_max_chars": 4000,  # cap OCR text sent to the model
     # Mouse mute control: when enabled, a mouse button mutes audio to the
     # model and another unmutes it. When disabled, those buttons behave
     # normally. Button names: left, right, middle, x (side-back), x2 (side-fwd).
@@ -371,6 +378,7 @@ _CORRECTIONS = [
 ]
 CONTEXT_TURNS = max(0, int(CFG.get("context_turns", 1)))
 HISTORY_MAX = max(0, int(CFG.get("history_max", 20)))
+SCREENSHOT_MAX_CHARS = max(200, int(CFG.get("screenshot_max_chars", 4000)))
 
 MOUSE_CONTROL_DEFAULT = bool(CFG.get("mouse_control", False))
 MOUSE_MUTE_BTN = str(CFG.get("mouse_mute_button", "x"))
@@ -641,6 +649,39 @@ class Transcriber:
                  getattr(info, "language", "?"), beam_size or WHISPER_BEAM,
                  len(text))
         return text
+
+
+def grab_screen():
+    """Capture the primary monitor as an RGB numpy image."""
+    if _mss is None or np is None:
+        raise RuntimeError("Screenshot needs the 'mss' package "
+                           "(pip install mss).")
+    with _mss.mss() as sct:
+        shot = sct.grab(sct.monitors[1])   # [1] = primary monitor
+    return np.frombuffer(shot.rgb, dtype=np.uint8).reshape(
+        shot.height, shot.width, 3)
+
+
+def ocr_image(arr):
+    """Extract text from an image array. Prefers RapidOCR (pip, offline);
+    falls back to Tesseract via pytesseract if installed."""
+    global _RAPIDOCR
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        if _RAPIDOCR is None:
+            _RAPIDOCR = RapidOCR()
+        result, _ = _RAPIDOCR(arr)
+        return "\n".join(str(line[1]) for line in result) if result else ""
+    except ImportError:
+        pass
+    try:
+        import pytesseract
+        from PIL import Image
+        return pytesseract.image_to_string(Image.fromarray(arr))
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError("OCR needs 'rapidocr-onnxruntime' (pip install "
+                           "rapidocr-onnxruntime) or Tesseract + pytesseract. "
+                           f"({e})")
 
 
 def ask_llm(text, style="", engine="offline", history=None, on_delta=None,
@@ -1000,8 +1041,14 @@ class Controller:
         line, and the question tagged with how it was captured so the LLM
         knows whether to expect recognition errors."""
         ctx = TOPICS.get(self.topic, "")
-        label = ("Question (typed, exact)" if source == "text" else
-                 "Question (from speech recognition, may be imperfect)")
+        if source == "text":
+            label = "Question (typed, exact)"
+        elif source == "screen":
+            label = ("Text read from a screenshot via OCR (may contain OCR "
+                     "errors or extra on-screen text). Answer the question or "
+                     "task it contains")
+        else:
+            label = "Question (from speech recognition, may be imperfect)"
         parts = []
         if ctx:
             parts.append(f"Topic context: {ctx}")
@@ -1110,6 +1157,37 @@ class Controller:
         except Exception as e:  # noqa: BLE001
             log.exception("voice process failed")
             STATE.update(status="idle", answer=f"Error: {e}")
+        finally:
+            self.busy = False
+
+    # ---- screenshot OCR ----
+    def answer_screenshot(self):
+        """Capture the PC screen, OCR it to text, and answer that."""
+        with self._lock:
+            if self.busy:
+                STATE.update(answer="Still answering the previous question - "
+                             "please wait.")
+                return
+            self.busy = True
+        self.mode = "idle"
+        STATE.update(status="processing", mode="idle",
+                     capture="screenshot -> OCR", answer="Reading the screen...")
+        log.info("screenshot OCR requested")
+        try:
+            text = ocr_image(grab_screen()).strip()
+            if len(text) > SCREENSHOT_MAX_CHARS:
+                text = text[:SCREENSHOT_MAX_CHARS]
+            if not text:
+                STATE.update(status="idle", transcript="",
+                             answer="No readable text found on the screen.")
+                return
+            self._answer(text, "screenshot OCR", source="screen")
+        except requests.exceptions.ConnectionError:
+            STATE.update(status="idle",
+                         answer="Could not reach Ollama. Is it running?")
+        except Exception as e:  # noqa: BLE001
+            log.exception("screenshot OCR failed")
+            STATE.update(status="idle", answer=f"Screenshot error: {e}")
         finally:
             self.busy = False
 
@@ -1932,6 +2010,7 @@ PHONE_HTML = """<!doctype html>
   .btn:active{ transform:scale(.97); filter:brightness(1.12); }
   #reaskbtn{ background:linear-gradient(135deg,var(--accent2),var(--accent));
              box-shadow:0 6px 18px rgba(124,92,246,.32); }
+  #shotbtn{ background:linear-gradient(135deg,#0ea5e9,#22c55e); }
   #livebtn{ background:linear-gradient(135deg,#2563eb,#3b82f6); }
   #livebtn.on{ background:linear-gradient(135deg,#dc2626,#ef4444); }
   #checkbtn{ background:var(--surface2); color:var(--text); border-color:var(--border2); }
@@ -2018,6 +2097,7 @@ PHONE_HTML = """<!doctype html>
         <select id="engine" onchange="setEngine()"></select>
       </div>
       <button id="reaskbtn" class="btn" onclick="reask()">Re-ask last question with this topic</button>
+      <button id="shotbtn" class="btn" onclick="screenshot()">Screenshot the PC screen &rarr; ask</button>
       <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
       <div class="row">
         <button id="checkbtn" class="btn" onclick="checkConn()">Check connections</button>
@@ -2164,6 +2244,11 @@ async function toggleMute(){
 async function reask(){
   document.getElementById('answer').textContent = 'Re-asking with the selected topic...';
   try{ await fetch('/reask', {method:'POST'}); }catch(e){}
+  poll();
+}
+async function screenshot(){
+  document.getElementById('answer').textContent = 'Reading the screen...';
+  try{ await fetch('/screenshot', {method:'POST'}); }catch(e){}
   poll();
 }
 async function elaborate(kind){
@@ -2337,6 +2422,10 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=lambda: CONTROLLER.elaborate(kind),
                              daemon=True).start()
             self._send(200, json.dumps({"ok": True}), "application/json")
+        elif self.path.startswith("/screenshot"):
+            threading.Thread(target=CONTROLLER.answer_screenshot,
+                             daemon=True).start()
+            self._send(200, json.dumps({"ok": True}), "application/json")
         else:
             self._send(404, "not found", "text/plain")
 
@@ -2407,7 +2496,7 @@ class ControlWindow:
     def __init__(self, phone_url):
         self.root = tk.Tk()
         self.root.title("Voice Answer")
-        self.root.geometry("330x580")
+        self.root.geometry("330x620")
         self.root.attributes("-topmost", True)
         self.root.resizable(False, False)
         self.root.configure(bg=UI_BG)
@@ -2447,6 +2536,10 @@ class ControlWindow:
                                      CONTROLLER.toggle_live, UI_SURFACE, UI_TEXT)
         self.live_button.config(state="disabled")
         self.live_button.pack(fill="x", padx=16, pady=3)
+
+        self.shot_button = self._btn(self.root, "Screenshot -> Ask",
+                                     self._shot_clicked, UI_SURFACE, UI_TEXT)
+        self.shot_button.pack(fill="x", padx=16, pady=3)
 
         mute_row = tk.Frame(self.root, bg=UI_BG)
         mute_row.pack(fill="x", padx=16, pady=(7, 3))
@@ -2523,6 +2616,11 @@ class ControlWindow:
             KEYS.stop_text_mode(send=True)
         else:
             KEYS.start_text_mode()
+
+    def _shot_clicked(self):
+        if CONTROLLER.ready and not CONTROLLER.busy:
+            threading.Thread(target=CONTROLLER.answer_screenshot,
+                             daemon=True).start()
 
     def _toggle_mouse(self):
         want = self.mouse_var.get()

@@ -369,6 +369,20 @@ servers), and the phone web endpoints. Two extra tests run automatically when
 possible: a real Ollama round-trip (if Ollama is up), and a real Whisper
 transcription if you set `VA_TEST_WHISPER=1` first.
 
+### Screenshot -> Ask (screen OCR)
+
+Click **"Screenshot the PC screen -> ask"** (on the phone or the PC window) to
+capture the PC's primary monitor, extract the text on it with OCR, and send that
+text to the model as the question. Useful for reading a question/task shown on
+screen without retyping it.
+
+- Needs two optional packages (already in `requirements.txt`):
+  `pip install mss rapidocr-onnxruntime` (offline, no external Tesseract).
+- The OCR text is capped by `screenshot_max_chars` (default 4000) and shown as
+  the transcript so you can see what was read.
+- The model is told the text came from OCR (so it tolerates OCR errors and extra
+  on-screen text).
+
 ### Live mode (continuous)
 
 Click **Start Live** (PC or phone) and the app listens continuously: it detects
