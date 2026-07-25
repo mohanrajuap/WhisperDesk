@@ -269,6 +269,9 @@ DEFAULT_CONFIG = {
     # (mouse_mute_button / mouse_unmute_button).
     "mouse_single_button": False,
     "mouse_double_click_ms": 450,   # max gap between the two clicks of a double
+    # Hold the mute button this long to trigger "Screenshot -> Ask" instead of
+    # muting. 0 disables the long-press shortcut.
+    "mouse_longpress_ms": 700,
 }
 
 
@@ -385,6 +388,7 @@ MOUSE_MUTE_BTN = str(CFG.get("mouse_mute_button", "x"))
 MOUSE_UNMUTE_BTN = str(CFG.get("mouse_unmute_button", "x2"))
 MOUSE_SINGLE_BUTTON = bool(CFG.get("mouse_single_button", False))
 MOUSE_DOUBLE_MS = int(CFG.get("mouse_double_click_ms", 450))
+MOUSE_LONGPRESS_MS = max(0, int(CFG.get("mouse_longpress_ms", 700)))
 
 VOICE_KEY = os.environ.get("VA_VOICE_KEY", CFG["voice_key"])
 TEXT_KEY = os.environ.get("VA_TEXT_KEY", CFG["text_key"])
@@ -1790,6 +1794,10 @@ class MouseControl:
         self._pending_timer = None
         self._last_press = 0.0
         self._double_ms = MOUSE_DOUBLE_MS / 1000.0
+        # long-press (hold the mute button) -> Screenshot -> Ask
+        self._long_timer = None
+        self._long_fired = False
+        self._long_ms = MOUSE_LONGPRESS_MS / 1000.0
         try:
             self._u32 = ctypes.windll.user32
             self._k32 = ctypes.windll.kernel32
@@ -1867,6 +1875,44 @@ class MouseControl:
             self._last_press = 0.0
         CONTROLLER.set_muted(True)
 
+    # ---- press / release with long-press support ----
+    def _mute_press(self):
+        """Mute button pressed: arm the long-press (screenshot) timer."""
+        if self._long_ms <= 0:
+            return
+        with self._click_lock:
+            self._long_fired = False
+            if self._long_timer is not None:
+                self._long_timer.cancel()
+            self._long_timer = threading.Timer(self._long_ms, self._long_fire)
+            self._long_timer.daemon = True
+            self._long_timer.start()
+
+    def _long_fire(self):
+        """Held long enough -> take a screenshot and ask, instead of muting."""
+        with self._click_lock:
+            self._long_timer = None
+            self._long_fired = True
+        log.info("mouse long-press -> screenshot")
+        threading.Thread(target=CONTROLLER.answer_screenshot,
+                         daemon=True).start()
+
+    def _mute_release(self):
+        """Released: if the long-press already fired, do nothing; otherwise
+        this was a short press -> the normal mute action."""
+        with self._click_lock:
+            if self._long_timer is not None:
+                self._long_timer.cancel()
+                self._long_timer = None
+            fired = self._long_fired
+            self._long_fired = False
+        if fired:
+            return
+        if MOUSE_SINGLE_BUTTON:
+            self._click()          # single click mutes / double unmutes
+        else:
+            CONTROLLER.set_muted(True)
+
     def _run(self):
         CMPFUNC = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int,
                                    wintypes.WPARAM, wintypes.LPARAM)
@@ -1912,18 +1958,20 @@ class MouseControl:
             data = ctypes.cast(ctypes.c_void_p(lParam),
                                ctypes.POINTER(self._MSLL)).contents.mouseData
             name, is_down = self._btn(wParam, data)
-            if MOUSE_SINGLE_BUTTON:
-                if name and name == MOUSE_MUTE_BTN:
-                    if is_down:
-                        try:
-                            self._click()
-                        except Exception:  # noqa: BLE001
-                            pass
-                    return 1  # block the button's normal action
-            elif name and name in (MOUSE_MUTE_BTN, MOUSE_UNMUTE_BTN):
+            # Mute button: short press = mute (or single/double-click action),
+            # hold = Screenshot -> Ask. Acting on release lets us tell them
+            # apart; the long-press timer fires while still held.
+            if name and name == MOUSE_MUTE_BTN:
+                try:
+                    self._mute_press() if is_down else self._mute_release()
+                except Exception:  # noqa: BLE001
+                    pass
+                return 1  # block the button's normal action
+            if (not MOUSE_SINGLE_BUTTON and name
+                    and name == MOUSE_UNMUTE_BTN):
                 if is_down:
                     try:
-                        CONTROLLER.set_muted(name == MOUSE_MUTE_BTN)
+                        CONTROLLER.set_muted(False)
                     except Exception:  # noqa: BLE001
                         pass
                 return 1  # block the button's normal action (down and up)
@@ -2639,6 +2687,9 @@ class ControlWindow:
             else:
                 detail = (f"Mute button:   {MOUSE_MUTE_BTN}\n"
                           f"Unmute button: {MOUSE_UNMUTE_BTN}")
+            if MOUSE_LONGPRESS_MS > 0:
+                detail += (f"\n   hold {MOUSE_LONGPRESS_MS} ms  =  "
+                           f"Screenshot -> Ask")
             messagebox.showinfo(
                 "Mouse control",
                 "Mouse mute is ON - the button's normal action is blocked "

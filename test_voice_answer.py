@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import threading
+import time
 import types
 import unittest
 import wave
@@ -776,6 +777,46 @@ class TestLiveComInit(unittest.TestCase):
         self.assertEqual(order[:2], ["coinit", "open"])   # COM first
         self.assertTrue(le._open_result)                  # open succeeded
         self.assertTrue(fake_ole.CoUninitialize.called)   # cleaned up
+
+
+class TestMouseLongPress(unittest.TestCase):
+    """Short press = mute; holding the mute button = Screenshot -> Ask."""
+
+    def setUp(self):
+        self.mc = va.MouseControl()
+        self.mc._long_ms = 0.15          # keep the test fast
+        va.CONTROLLER.set_muted(False)
+
+    def tearDown(self):
+        va.CONTROLLER.set_muted(False)
+
+    def test_short_press_mutes_and_no_screenshot(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "answer_screenshot") as shot:
+            self.mc._mute_press()
+            self.mc._mute_release()      # released before the long-press fires
+            self.assertTrue(va.CONTROLLER.muted)
+            shot.assert_not_called()
+
+    def test_long_press_screenshots_and_does_not_mute(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "answer_screenshot") as shot:
+            self.mc._mute_press()
+            time.sleep(0.3)              # hold past the long-press threshold
+            self.mc._mute_release()
+            time.sleep(0.1)
+            shot.assert_called_once()
+            self.assertFalse(va.CONTROLLER.muted)   # long press must not mute
+
+    def test_longpress_disabled_when_zero(self):
+        import unittest.mock as mock
+        self.mc._long_ms = 0
+        with mock.patch.object(va.CONTROLLER, "answer_screenshot") as shot:
+            self.mc._mute_press()
+            time.sleep(0.2)
+            self.mc._mute_release()
+            shot.assert_not_called()
+            self.assertTrue(va.CONTROLLER.muted)
 
 
 class TestMouseDecoder(unittest.TestCase):

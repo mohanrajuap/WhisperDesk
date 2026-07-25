@@ -133,6 +133,10 @@ Two ways to use it, set in `config.json`:
   action is blocked** (a low-level Windows hook swallows them), so pressing the
   side button won't also trigger browser back/forward. When the toggle is
   **off**, the hook is removed and the buttons behave completely normally.
+- **Hold the mute button** (default 700 ms, `mouse_longpress_ms`) to trigger
+  **Screenshot -> Ask** instead of muting — capture the screen, OCR it, and send
+  it to the model without touching the keyboard. A short press still mutes as
+  usual; set `mouse_longpress_ms` to `0` to disable the shortcut.
 - To also block the buttons inside an app that's running **as administrator**,
   start Voice Answer as administrator too (Windows UIPI).
 - Use `map_mouse.py` to assign buttons interactively: `python map_mouse.py`,
