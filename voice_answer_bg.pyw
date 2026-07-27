@@ -18,6 +18,74 @@ into other apps, run it "as administrator". The laptop FN key cannot be used by
 any software, which is why TEXT mode uses Caps Lock.
 
 Run:  pythonw voice_answer_bg.pyw
+
+===========================================================================
+ARCHITECTURE  (read this first)
+===========================================================================
+
+The app turns an INPUT (spoken audio, typed text, or a screenshot) into a
+QUESTION, sends it to an LLM, and shows the streamed ANSWER on the PC window
+and on any phone/browser pointed at this PC over the LAN.
+
+DATA FLOW (one question, end to end):
+
+    input ---> text ---------> prompt --------> LLM ------> STATE ---> UIs
+    -----      ----            ------           ---         -----      ---
+    voice      Whisper         compose()        ask_llm()   the        PC window
+    (system    transcribe()    adds the         streams     single     (Tk) polls
+    audio via  + corrections   selected topic   tokens      source     STATE 4x/s;
+    WASAPI     + normalize     context and a     from        of         phone page
+    loopback)                  source label      Ollama      truth      polls /state
+    text       (typed as-is)   (typed / voice /  (offline)              via HTTP.
+    screenshot grab_screen()   screenshot). The  or an
+    (OCR via   + ocr_image()   answer mode is    OpenAI-
+    RapidOCR)                  added to the      compatible
+                               system prompt.    API (online)
+
+KEY OBJECTS:
+  * STATE (class State) - the single shared source of truth (mode, status,
+      topic/role, the current transcript + answer, history, mute flag, ...).
+      Every UI just reflects STATE; every action just mutates STATE. Guarded
+      by a lock; `version` bumps on every change so pollers can diff cheaply.
+  * CONTROLLER (class Controller) - the brain. Holds the current settings and
+      the entry-point actions: voice record/stop, answer_text, answer_screenshot,
+      reask, elaborate, set_topic/role/mode/engine/monitor, mute. It composes
+      prompts and calls ask_llm, writing results into STATE.
+  * AudioRecorder / Transcriber - capture system audio (WASAPI loopback) and
+      transcribe it locally with faster-whisper.
+  * grab_screen / ocr_image - capture a monitor and OCR it (screenshot input).
+  * ask_llm (+ _ask_ollama / _ask_online) - the LLM clients; both stream.
+  * LiveEngine (LIVE) - continuous listening: detects utterances by loudness/
+      silence and auto-answers each, without stopping between questions.
+  * KeyControl (KEYS) - global hold-keys: Right Ctrl = voice, Caps Lock = type.
+  * MouseControl (MOUSE) - optional low-level mouse hook: a button mutes/unmutes;
+      holding it triggers a screenshot.
+  * Handler + start_web_server - the phone web server: serves PHONE_HTML and
+      the /state (GET) + action (POST) endpoints. PHONE_HTML is the whole
+      phone/desktop UI (HTML/CSS/JS baked into this file as a string).
+  * ControlWindow - the always-on-top Tk window on the PC.
+
+THREADING (important - Windows COM/WASAPI care about which thread opens audio):
+  * main thread          - runs the Tk window event loop (ControlWindow.run).
+  * load_models thread   - builds the recorder + Whisper model at startup.
+  * web server threads    - one per HTTP request (ThreadingHTTPServer); phone
+                            actions run here. Audio must NOT be opened here
+                            without COM init - see LiveEngine._run.
+  * LiveEngine worker     - owns the live audio stream for its whole session on
+                            a COM-initialized thread; also the answer worker.
+  * keyboard / mouse hooks - their own threads (from the keyboard/mouse libs).
+  * per-answer threads     - answer_text/screenshot/reask/elaborate run in a
+                            daemon thread so the UI/HTTP stays responsive.
+  CONTROLLER.busy (under CONTROLLER._lock) serialises answers so a manual
+  action and a live utterance never answer at the same time.
+
+CONFIG: everything tunable lives in config.json (created from DEFAULT_CONFIG
+  on first run). Env vars (VA_*) override individual settings.
+
+The file is organised top-to-bottom in these sections:
+  config + logging -> audio capture/transcribe -> screen OCR -> LLM clients ->
+  STATE -> CONTROLLER -> LiveEngine -> KeyControl -> MouseControl ->
+  web server (PHONE_HTML + Handler) -> ControlWindow -> main().
 """
 
 import os
@@ -280,6 +348,8 @@ DEFAULT_CONFIG = {
 
 
 def load_config():
+    """Load config.json over the DEFAULT_CONFIG (creating it on first run),
+    keep only known keys, and warn about unknown ones (likely typos)."""
     path = os.path.join(BASE_DIR, "config.json")
     cfg = dict(DEFAULT_CONFIG)
     if os.path.exists(path):
@@ -472,6 +542,8 @@ class AudioRecorder:
         self._device = self._get_loopback_device()
 
     def _get_loopback_device(self):
+        """Find the WASAPI loopback device that matches the current default
+        speaker (so we record whatever the PC is playing), else the first one."""
         try:
             wasapi = self._pa.get_host_api_info_by_type(pyaudio.paWASAPI)
         except OSError:
@@ -491,6 +563,8 @@ class AudioRecorder:
         return self._device["name"]
 
     def start(self, attempts=3):
+        """Open the loopback stream and begin buffering frames. Retries the
+        intermittent WASAPI -9999 error (recreating PyAudio between tries)."""
         if self._recording:
             return
         # WASAPI needs COM on the opening thread; harmless if already set (this
@@ -549,6 +623,8 @@ class AudioRecorder:
         return (in_data, pyaudio.paContinue)
 
     def stop(self):
+        """Stop recording; measure the peak/duration, downmix to mono 16 kHz,
+        normalize, and write a WAV. Returns the path (or None if no audio)."""
         if not self._recording:
             return None
         self._recording = False
@@ -653,10 +729,17 @@ def normalize_pcm(raw, target=0.95, floor=250, max_gain=8.0):
 
 
 class Transcriber:
+    """Wraps a faster-whisper model. transcribe() takes a WAV path and returns
+    cleaned, corrected text. One instance is created at startup and reused for
+    both voice mode and live mode."""
+
     def __init__(self, model_size=WHISPER_MODEL_SIZE):
         self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
 
     def transcribe(self, wav_path, beam_size=None, vocab=None):
+        """WAV file -> text. Forces the language, biases the decoder with the
+        vocab hint, drops likely hallucinations, then applies the mis-hearing
+        corrections. `beam_size` lets live mode decode faster than voice mode."""
         segments, info = self.model.transcribe(
             wav_path,
             vad_filter=WHISPER_VAD,
@@ -732,6 +815,9 @@ def ask_llm(text, style="", engine="offline", history=None, on_delta=None,
 
 
 def _ask_ollama(messages, on_delta=None, usage=None):
+    """Offline path: stream a chat completion from a local Ollama server,
+    calling on_delta with the growing text and filling `usage` with token
+    counts from the final 'done' chunk."""
     payload = {"model": OLLAMA_MODEL, "stream": True, "messages": messages,
                "keep_alive": OLLAMA_KEEP_ALIVE,
                "options": {"temperature": LLM_TEMPERATURE}}
@@ -763,6 +849,10 @@ def _ask_ollama(messages, on_delta=None, usage=None):
 
 
 def _ask_online(messages, on_delta=None, usage=None):
+    """Online path: stream a chat completion from an OpenAI-compatible API
+    (DeepSeek/Grok/Gemini/...). Parses SSE 'data:' chunks for tokens and the
+    usage record; returns an error string (not an exception) on HTTP errors so
+    the message shows in the UI. Falls back to a non-streamed body if needed."""
     if not ONLINE_API_KEY:
         return ("No online API key set. Add your key to config.json "
                 "(\"online_api_key\") and restart.")
@@ -889,6 +979,11 @@ def check_connections():
 # ------------------------------ shared state ------------------------------- #
 
 class State:
+    """The single shared source of truth, read by both UIs and mutated by every
+    action. Thread-safe: all reads/writes go through the lock, and `version`
+    increments on every change so pollers (phone + PC) can cheaply detect what
+    changed. History is persisted to disk so it survives restarts."""
+
     def __init__(self):
         self._lock = threading.Lock()
         self.version = 0
@@ -934,6 +1029,7 @@ class State:
             self.version += 1
 
     def add_history(self, q, a):
+        """Append a completed Q&A to history (capped, then saved to disk)."""
         if HISTORY_MAX <= 0 or not a:
             return
         with self._lock:
@@ -949,6 +1045,8 @@ class State:
             self._save_history()
 
     def snapshot(self):
+        """An immutable copy of the whole state - what /state returns and what
+        the PC window reads each refresh. Topics are already filtered by role."""
         with self._lock:
             return {
                 "version": self.version, "mode": self.mode,
@@ -970,6 +1068,8 @@ STATE = State()
 
 
 def level_word(peak):
+    """Human label for a captured audio peak (0-32767): unknown / SILENT /
+    quiet / good - shown in the phone's capture details."""
     if peak is None:
         return "unknown"
     if peak < 500:
@@ -982,6 +1082,13 @@ def level_word(peak):
 # ------------------------------- controller -------------------------------- #
 
 class Controller:
+    """The brain. Holds the current settings (topic/role/mode/engine/monitor,
+    mute) and exposes every entry-point action the UIs and hooks call: voice
+    record/stop, answer_text, answer_screenshot, reask, elaborate, and the
+    set_* setters. Actions build a prompt (compose) and call ask_llm, writing
+    the streamed result into STATE. `busy` (under `_lock`) serialises answers so
+    a manual action and a live utterance never run at the same time."""
+
     def __init__(self):
         self.recorder = None
         self.transcriber = None
@@ -1002,6 +1109,8 @@ class Controller:
         self.last_source = "voice"
 
     def set_engine(self, name):
+        """Switch offline (local Ollama) vs online (cloud API). Switching to
+        offline warms the Ollama model so the next answer has no load stall."""
         if name in ENGINE_NAMES:
             self.engine = name
             STATE.update(engine=name)
@@ -1017,6 +1126,7 @@ class Controller:
         log.info("muted=%s", self.muted)
 
     def toggle_muted(self):
+        """Flip the mute state (used by the Mute button / short mouse press)."""
         self.set_muted(not self.muted)
 
     def set_mouse_control(self, value):
@@ -1028,14 +1138,21 @@ class Controller:
         return ok
 
     def recent_context(self):
+        """The last few (question, answer) pairs to send as follow-up context
+        (so 'explain that more' works). Length is `context_turns`."""
         return self.context[-CONTEXT_TURNS:] if CONTEXT_TURNS else []
 
     def remember(self, q, a):
+        """Record a completed Q&A for follow-up context (capped to
+        `context_turns`)."""
         if CONTEXT_TURNS and a:
             self.context.append((q, a))
             del self.context[:-CONTEXT_TURNS]
 
     def set_role(self, name):
+        """Pick a role (Developer/Support/...). Filters the topic list to that
+        role's topics; keeps the current topic if still valid, else picks the
+        first."""
         if name in ROLES:
             self.role = name
             topics = ROLES[name]
@@ -1047,12 +1164,16 @@ class Controller:
             log.info("role set: %s (topic=%s)", name, self.topic)
 
     def set_topic(self, name):
+        """Set the topic whose context is prepended to the question (and whose
+        terms bias Whisper)."""
         if name in TOPICS:
             self.topic = name
             STATE.update(topic=name)
             log.info("topic set: %s", name)
 
     def set_screenshot_monitor(self, n):
+        """Choose which monitor 'Screenshot -> Ask' captures (0 = all combined,
+        1..N = a specific physical screen). Ignores out-of-range values."""
         try:
             n = int(n)
         except (TypeError, ValueError):
@@ -1063,12 +1184,16 @@ class Controller:
             log.info("screenshot monitor set: %s", n)
 
     def set_answer_mode(self, name):
+        """Set the answer style (General/Interview/Study) appended to the
+        system prompt."""
         if name in ANSWER_MODES:
             self.answer_mode = name
             STATE.update(answer_mode=name)
             log.info("answer mode set: %s", name)
 
     def style(self):
+        """The extra system-prompt text for the current answer mode ('' for
+        General)."""
         return ANSWER_MODES.get(self.answer_mode, "")
 
     def vocab_hint(self):
@@ -1106,8 +1231,10 @@ class Controller:
         parts.append(f"{label}: {text}")
         return "\n".join(parts)
 
-    # ---- voice ----
+    # ---- voice ----  (record system audio -> transcribe -> answer)
     def toggle(self):
+        """Start or stop a voice recording (PC button / Ctrl+Alt+R hotkey).
+        No-op while busy, typing, or in live mode; blocked while muted."""
         with self._lock:
             if not self.ready or self.busy or self.mode in ("text", "live"):
                 return
@@ -1121,6 +1248,8 @@ class Controller:
                 self._stop_voice()
 
     def start_voice(self):
+        """Begin recording (used by the Right-Ctrl hold). No-op if not idle or
+        muted."""
         with self._lock:
             if (not self.ready or self.busy or self.recording
                     or self.mode in ("text", "live")):
@@ -1132,18 +1261,21 @@ class Controller:
             self._start_voice()
 
     def toggle_live(self):
+        """Start or stop continuous live mode."""
         if self.mode == "live":
             LIVE.stop()
         elif self.ready and self.mode == "idle" and not self.busy:
             LIVE.start()
 
     def stop_voice(self):
+        """Stop recording (Right-Ctrl release) and kick off processing."""
         with self._lock:
             if not self.recording:
                 return
             self._stop_voice()
 
     def _start_voice(self):
+        # Open the loopback stream and mark recording (caller holds the lock).
         try:
             self.recorder.start()
         except Exception as e:  # noqa: BLE001
@@ -1166,6 +1298,8 @@ class Controller:
         threading.Thread(target=self._process_voice, daemon=True).start()
 
     def _process_voice(self):
+        """Runs in a worker thread after a voice recording stops: stop the
+        recorder -> skip if silent -> transcribe -> answer. Errors go to STATE."""
         try:
             wav = self.recorder.stop()
             if not wav:
@@ -1219,8 +1353,8 @@ class Controller:
         return live
 
     def _action_end(self, live):
-        # Reset busy and, if live mode was running, put the UI back to
-        # 'live - listening' so a screenshot/text answer doesn't stop it.
+        """Finish a manual action: release busy and, if live mode was running,
+        put the UI back to 'live - listening' so the answer didn't stop it."""
         self.busy = False
         if live:
             STATE.update(mode="live", status="idle")
@@ -1259,6 +1393,8 @@ class Controller:
 
     # ---- text ----
     def answer_text(self, text):
+        """Answer a typed question (from PC text mode). Runs the normal
+        topic/mode/engine/context pipeline; preserves live mode if it's on."""
         with self._lock:
             if self.busy:
                 # Don't silently drop the question - tell the user why.
@@ -1354,6 +1490,11 @@ class Controller:
 
     # ---- shared ----
     def _answer(self, text, capture_label, source="voice", extra=""):
+        """The shared answer step for every input: compose the prompt (topic +
+        source label + optional extra instruction), stream the LLM answer into
+        STATE, remember it for follow-ups + history, and show token usage. The
+        clean `text` is what the user sees; the scaffolded prompt goes to the
+        model only."""
         # `composed` (with topic/source scaffolding) goes to the LLM only;
         # the clean `text` is what the user sees and what history stores.
         # `extra` is an optional follow-up instruction (example / explain).
@@ -1451,6 +1592,9 @@ class LiveEngine:
         self._pa = None
 
     def start(self):
+        """Begin continuous live mode: spawn the worker thread (which opens and
+        owns the audio stream on a COM-initialized thread) and wait for the open
+        to succeed before flipping the UI to 'live'."""
         if self.active or np is None:
             if np is None:
                 STATE.update(answer="Live mode needs numpy (pip install numpy).")
@@ -1503,6 +1647,11 @@ class LiveEngine:
             self._q.put((utter, self._channels, self._rate))
 
     def _cb(self, in_data, n, t, s):
+        """PortAudio callback (runs on the audio thread, must be fast). Buffers
+        speech, tracks silence/duration to detect the end of an utterance, and
+        flushes complete utterances to the worker queue. While muted it drops
+        audio (flushing anything already captured so a mid-mute question still
+        gets answered)."""
         if not self.active:
             return (in_data, pyaudio.paComplete)
         if CONTROLLER.muted:
@@ -1540,6 +1689,9 @@ class LiveEngine:
         return (in_data, pyaudio.paContinue)
 
     def _run(self):
+        """The live worker thread: initialize COM, open + own the audio stream
+        for the whole session, then loop pulling captured utterances off the
+        queue and answering each. Cleans up the stream + COM on exit."""
         # WASAPI needs COM initialized on the thread that opens the stream.
         # This long-lived worker owns the stream for the whole live session,
         # so it works regardless of what thread called start() (PC or phone).
@@ -1612,6 +1764,9 @@ class LiveEngine:
             log.exception("live reconnect failed; will retry")
 
     def _process(self, raw, ch, rate):
+        """Answer one captured live utterance, but only if no manual action is
+        answering (mutual exclusion via CONTROLLER.busy); the real work is in
+        _process_locked."""
         # Skip this utterance if a manual action (screenshot / text / re-ask)
         # is answering, so they don't clobber each other. Hold busy for the
         # whole utterance so a manual action can't start mid-answer either.
@@ -1625,6 +1780,8 @@ class LiveEngine:
             CONTROLLER.busy = False
 
     def _process_locked(self, raw, ch, rate):
+        """Transcribe a live utterance and answer it (topic/mode/engine/context
+        all apply), streaming the answer into STATE and adding it to history."""
         raw, ch, rate = downmix_for_whisper(raw, ch, rate)
         raw = normalize_pcm(raw)
         path = os.path.join(tempfile.gettempdir(),
@@ -1670,6 +1827,9 @@ class LiveEngine:
         log.info("live answered (%d chars)", len(text))
 
     def stop(self):
+        """End live mode. Just signals the worker (active=False); the worker
+        closes the stream on its own COM thread, since closing it from here
+        would be unsafe."""
         if not self.active:
             return
         self.active = False
@@ -1700,6 +1860,8 @@ class KeyControl:
         self._enter_count = 0
 
     def install(self):
+        """Register the global hold-key hooks: press+release on the voice key
+        (Right Ctrl) and the text key (Caps Lock). Needs the `keyboard` lib."""
         try:
             import keyboard
         except ImportError:
@@ -1761,6 +1923,9 @@ class KeyControl:
             self._finish_text(send=send)
 
     def _enter_text_mode(self):
+        """Start capturing keystrokes into a question buffer, suppressed from
+        other apps (Enter x2 sends, Esc cancels). Falls back to non-blocking
+        capture if suppression can't be installed."""
         CONTROLLER.mode = "text"
         self._buffer = []
         self._enter_count = 0
@@ -1775,6 +1940,8 @@ class KeyControl:
             self._text_hook = self.kb.hook(self._on_key)  # fallback: no block
 
     def _on_key(self, e):
+        """Build the typed question from key events: Enter x2 sends, Esc
+        cancels, backspace/space/tab handled, single chars appended."""
         if e.event_type != "down":
             return
         name = e.name or ""
@@ -1799,6 +1966,8 @@ class KeyControl:
         STATE.update(transcript="".join(self._buffer))
 
     def _finish_text(self, send):
+        """Leave text mode: unhook the keyboard, then either answer the typed
+        text (in a worker thread) or report it was cancelled."""
         if self._text_hook is not None:
             try:
                 self.kb.unhook(self._text_hook)
@@ -1851,6 +2020,8 @@ class MouseControl:
     }
 
     class _MSLL(ctypes.Structure):
+        """MSLLHOOKSTRUCT - the payload Windows passes to a low-level mouse
+        hook. `mouseData`'s high word tells x1 from x2 for the side buttons."""
         _fields_ = [("pt", wintypes.POINT),
                     ("mouseData", wintypes.DWORD),
                     ("flags", wintypes.DWORD),
@@ -1893,6 +2064,8 @@ class MouseControl:
         return name, is_down
 
     def enable(self):
+        """Install the low-level mouse hook on its own thread and wait until
+        it's actually up. Returns True on success."""
         if self.enabled:
             return True
         if not self.available():
@@ -1905,6 +2078,7 @@ class MouseControl:
         return self.enabled
 
     def disable(self):
+        """Remove the mouse hook so the buttons behave normally again."""
         if not self.enabled:
             return
         self.enabled = False
@@ -2029,6 +2203,9 @@ class MouseControl:
         log.info("mouse control OFF")
 
     def _proc(self, nCode, wParam, lParam):
+        """The hook callback for every mouse event. For the mapped mute button
+        it drives press/release (short = mute, hold = screenshot) and returns 1
+        to swallow the button's normal action; everything else passes through."""
         if nCode == 0 and self.enabled:
             data = ctypes.cast(ctypes.c_void_p(lParam),
                                ctypes.POINTER(self._MSLL)).contents.mouseData
@@ -2517,10 +2694,18 @@ poll();
 
 
 class Handler(BaseHTTPRequestHandler):
+    """The phone/LAN web server. GET '/' serves PHONE_HTML (the whole UI); GET
+    '/state' returns the STATE snapshot the pages poll ~2x/s. POST endpoints
+    (/topic, /role, /mode, /engine, /live, /mute, /reask, /elaborate,
+    /screenshot, /monitor, ...) invoke the matching CONTROLLER action; the
+    heavier ones run in a daemon thread so the request returns immediately."""
+
     def log_message(self, *args):
+        # Silence the default per-request stderr logging.
         pass
 
     def _send(self, code, body, ctype):
+        """Write a full HTTP response (status, content-type, no-store, body)."""
         data = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -2530,6 +2715,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        """/state -> JSON snapshot the pages poll; '/' or '/index' -> the UI."""
         if self.path.startswith("/state"):
             self._send(200, json.dumps(STATE.snapshot()), "application/json")
         elif self.path == "/" or self.path.startswith("/index"):
@@ -2538,6 +2724,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "not found", "text/plain")
 
     def do_POST(self):
+        """Dispatch an action endpoint to the matching CONTROLLER method. The
+        `name` query param carries the value (topic/role/mode/engine/monitor);
+        the heavier actions are spawned in a daemon thread so this returns fast."""
         q = parse_qs(urlparse(self.path).query)
         name = (q.get("name") or [""])[0]
         if self.path.startswith("/role"):
@@ -2600,6 +2789,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def get_lan_ip():
+    """Best-effort LAN IP of this PC (for the phone URL), found by opening a
+    UDP socket toward a public address - no packets are actually sent."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("8.8.8.8", 80))
@@ -2615,6 +2806,9 @@ WEB_SERVER = None  # set in start_web_server; used for a clean restart
 
 
 def start_web_server():
+    """Bind the phone web server (trying a few ports if the first is busy),
+    serve it in a background thread, write the reachable URL to PHONE_URL.txt,
+    and return that URL."""
     # Try the configured port, then a few above it, so a busy port (e.g. the
     # app already running, or a leftover process) doesn't crash startup.
     global WEB_SERVER
@@ -2662,6 +2856,11 @@ UI_AMBER = "#f59e0b"
 
 
 class ControlWindow:
+    """The always-on-top Tk window on the PC. Builds the dark-themed controls
+    (dropdowns + buttons), then _refresh() polls STATE ~4x/s to keep the labels,
+    button colours, and dropdowns in sync with whatever the phone or hooks did.
+    Runs on the main thread (which is where Tk and WASAPI want to live)."""
+
     def __init__(self, phone_url):
         self.root = tk.Tk()
         self.root.title("Voice Answer")
@@ -2887,6 +3086,11 @@ class ControlWindow:
         threading.Thread(target=do, daemon=True).start()
 
     def _refresh(self):
+        """Poll STATE ~4x/s and repaint the window: mute button, dropdowns
+        (incl. rebuilding the Topic list when the role changes), the live
+        button, and the big mode label + status line for every state. Then
+        reschedule itself. This is how the PC window stays in sync with the
+        phone and the hooks."""
         snap = STATE.snapshot()
         mode, status = snap["mode"], snap["status"]
         # Mute button reflects state; mouse checkbox stays in sync with phone.
@@ -2981,6 +3185,9 @@ class ControlWindow:
 # ---------------------------------- main ----------------------------------- #
 
 def load_models(window):
+    """Startup worker: build the AudioRecorder and load the Whisper model (both
+    slow), then flip CONTROLLER.ready so the UI enables. Errors surface in STATE
+    so the user sees why it didn't come up."""
     try:
         CONTROLLER.recorder = AudioRecorder()
         log.info("audio device: %s", CONTROLLER.recorder.device_name)
@@ -2999,6 +3206,9 @@ def load_models(window):
 
 
 def main():
+    """Entry point: start the web server, build the PC window, kick off model
+    loading, register the global hotkeys + hold-keys (+ mouse control if
+    configured), then run the Tk event loop. On exit, tear everything down."""
     log.info("starting up")
     try:
         phone_url = start_web_server()
