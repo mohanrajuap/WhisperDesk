@@ -2321,11 +2321,11 @@ PHONE_HTML = """<!doctype html>
                 animation:scanmove 1.05s ease-in-out infinite; }
   @keyframes scanmove{ 0%{ top:-3px; } 50%{ top:20px; } 100%{ top:-3px; } }
 
-  .panel{ background:var(--surface); border:1px solid var(--border); border-radius:16px;
-          padding:10px; display:flex; flex-direction:column; gap:7px;
+  .panel{ background:var(--surface); border:1px solid var(--border); border-radius:15px;
+          padding:8px; display:flex; flex-direction:column; gap:6px;
           box-shadow:0 10px 34px rgba(0,0,0,.36); }
-  .row{ display:flex; gap:7px; }
-  select,.btn{ height:40px; border-radius:10px; font-size:13px; font-weight:600;
+  .row{ display:flex; gap:6px; }
+  select,.btn{ height:36px; border-radius:9px; font-size:12.5px; font-weight:600;
                font-family:inherit; }
   select{ flex:1; min-width:0; padding:0 36px 0 13px; color:var(--text);
           border:1px solid var(--border2); -webkit-appearance:none; appearance:none;
@@ -2378,7 +2378,7 @@ PHONE_HTML = """<!doctype html>
   .btn.f{ background:var(--surface2); color:var(--text);
           border:1px solid var(--border2); }
   .askbar{ display:flex; gap:9px; }
-  #askbox{ flex:1; min-width:0; height:40px; border-radius:10px; padding:0 13px;
+  #askbox{ flex:1; min-width:0; height:38px; border-radius:9px; padding:0 12px;
            font-size:14px; font-family:inherit; color:var(--text);
            background:var(--surface2); border:1px solid var(--border2);
            -webkit-appearance:none; appearance:none; }
@@ -2434,13 +2434,13 @@ PHONE_HTML = """<!doctype html>
       <div class="row">
         <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
         <button id="reaskbtn" class="btn" onclick="reask()">Re-ask</button>
+        <button id="mutebtn" class="btn" onclick="toggleMute()">Mute</button>
       </div>
       <div class="row">
         <select id="monitor" onchange="setMonitor()" style="display:none"></select>
         <button id="shotbtn" class="btn" onclick="screenshot()">Screenshot &rarr; ask</button>
-        <button id="mutebtn" class="btn" onclick="toggleMute()">Mute</button>
+        <button id="checkbtn" class="btn" onclick="checkConn()">Check</button>
       </div>
-      <button id="checkbtn" class="btn" onclick="checkConn()">Check connections</button>
     </section>
    </div>
    <div class="col-right">
