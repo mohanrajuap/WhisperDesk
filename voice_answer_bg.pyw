@@ -323,8 +323,11 @@ DEFAULT_CONFIG = {
         "type script": "TypeScript", "node js": "Node.js",
         "terra form": "Terraform", "c sharp": "C#", "c plus plus": "C++",
     },
-    "context_turns": 1,           # previous Q&A pairs sent for follow-ups
+    "context_turns": 3,           # previous Q&A pairs kept for follow-up chat
     "history_max": 20,            # answers kept in the phone History list
+    # Log every outgoing LLM request (endpoint, model, params, messages) to
+    # voice_answer.log for auditing. The API key is NEVER logged. Off by default.
+    "log_requests": False,
     "screenshot_max_chars": 4000,  # cap OCR text sent to the model
     # Which monitor "Screenshot -> Ask" captures: 1 = primary (desktop 1),
     # 2 = second (desktop 2), etc.; 0 = all monitors combined. Also selectable
@@ -453,8 +456,9 @@ _CORRECTIONS = [
     (re.compile(r"\b" + re.escape(k) + r"\b", re.IGNORECASE), v)
     for k, v in (CFG.get("corrections") or {}).items()
 ]
-CONTEXT_TURNS = max(0, int(CFG.get("context_turns", 1)))
+CONTEXT_TURNS = max(0, int(CFG.get("context_turns", 3)))
 HISTORY_MAX = max(0, int(CFG.get("history_max", 20)))
+LOG_REQUESTS = bool(CFG.get("log_requests", False))
 SCREENSHOT_MAX_CHARS = max(200, int(CFG.get("screenshot_max_chars", 4000)))
 SCREENSHOT_MONITOR = int(CFG.get("screenshot_monitor", 1))
 
@@ -809,6 +813,18 @@ def ask_llm(text, style="", engine="offline", history=None, on_delta=None,
         messages.append({"role": "user", "content": q})
         messages.append({"role": "assistant", "content": a})
     messages.append({"role": "user", "content": text})
+    if LOG_REQUESTS:
+        # Audit: log exactly what leaves the machine. The API key lives in the
+        # HTTP header (added later) and is never part of this, so it's safe.
+        endpoint = ONLINE_API_URL if engine == "online" else OLLAMA_URL
+        model = ONLINE_MODEL if engine == "online" else OLLAMA_MODEL
+        try:
+            log.info("[request] POST %s model=%s temp=%s max_tokens=%s\n"
+                     "messages=%s", endpoint, model, LLM_TEMPERATURE,
+                     MAX_ANSWER_TOKENS or "unlimited",
+                     json.dumps(messages, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            pass
     if engine == "online":
         return _ask_online(messages, on_delta, usage)
     return _ask_ollama(messages, on_delta, usage)
@@ -2361,6 +2377,14 @@ PHONE_HTML = """<!doctype html>
   .followups{ margin-top:9px; }
   .btn.f{ background:var(--surface2); color:var(--text);
           border:1px solid var(--border2); }
+  .askbar{ display:flex; gap:9px; }
+  #askbox{ flex:1; min-width:0; height:46px; border-radius:12px; padding:0 14px;
+           font-size:15px; font-family:inherit; color:var(--text);
+           background:var(--surface2); border:1px solid var(--border2);
+           -webkit-appearance:none; appearance:none; }
+  #askbox::placeholder{ color:var(--faint); }
+  .btn.ask{ flex:none; padding:0 22px;
+            background:linear-gradient(135deg,var(--accent2),var(--accent)); }
 
   details.inputbox{ margin:14px 6px 0; font-size:12.5px; }
   details.inputbox summary{ cursor:pointer; padding:6px 0; list-style:none; color:var(--muted); }
@@ -2420,6 +2444,12 @@ PHONE_HTML = """<!doctype html>
     </section>
    </div>
    <div class="col-right">
+    <div class="askbar">
+      <input id="askbox" type="text" autocomplete="off"
+             placeholder="Type a question or follow-up..."
+             onkeydown="if(event.key==='Enter')ask()">
+      <button class="btn ask" onclick="ask()">Ask</button>
+    </div>
     <div id="transcript" class="qline">-</div>
 
     <section class="answer-card">
@@ -2565,6 +2595,17 @@ async function reask(){
 async function screenshot(){
   document.getElementById('answer').textContent = 'Reading the screen...';
   try{ await fetch('/screenshot', {method:'POST'}); }catch(e){}
+  poll();
+}
+async function ask(){
+  const inp = document.getElementById('askbox');
+  const t = (inp.value || '').trim();
+  if (!t) return;
+  inp.value = '';
+  document.getElementById('answer').textContent = 'Thinking...';
+  try{ await fetch('/ask', {method:'POST',
+       headers:{'Content-Type':'application/json'},
+       body: JSON.stringify({text: t})}); }catch(e){}
   poll();
 }
 function syncMonitors(s){
@@ -2726,9 +2767,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         """Dispatch an action endpoint to the matching CONTROLLER method. The
         `name` query param carries the value (topic/role/mode/engine/monitor);
-        the heavier actions are spawned in a daemon thread so this returns fast."""
+        /ask reads the question from the JSON body; the heavier actions are
+        spawned in a daemon thread so this returns fast."""
         q = parse_qs(urlparse(self.path).query)
         name = (q.get("name") or [""])[0]
+        if self.path.startswith("/ask"):
+            # Type a question / follow-up from the phone (body: {"text": "..."}).
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
+            try:
+                text = json.loads(raw).get("text", "")
+            except ValueError:
+                text = raw
+            text = (text or "").strip()
+            if text:
+                threading.Thread(target=lambda: CONTROLLER.answer_text(text),
+                                 daemon=True).start()
+            self._send(200, json.dumps({"ok": bool(text)}), "application/json")
+            return
         if self.path.startswith("/role"):
             CONTROLLER.set_role(name)
             self._send(200, json.dumps({"ok": True, "role": CONTROLLER.role,

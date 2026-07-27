@@ -1082,6 +1082,69 @@ class TestEndpointRouting(unittest.TestCase):
         f.assert_called()
 
 
+class TestAskEndpoint(unittest.TestCase):
+    """Typing a question from the phone (/ask) routes to answer_text."""
+
+    def setUp(self):
+        self.srv, self.url = serve(va.Handler)
+
+    def tearDown(self):
+        self.srv.shutdown()
+
+    def test_ask_body_routes_to_answer_text(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "answer_text") as f:
+            r = requests.post(self.url + "/ask",
+                              json={"text": "what is a closure"}, timeout=5)
+            self.assertTrue(r.json()["ok"])
+            time.sleep(0.15)                 # runs in a thread
+        f.assert_called_once_with("what is a closure")
+
+    def test_ask_empty_is_ignored(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "answer_text") as f:
+            r = requests.post(self.url + "/ask", json={"text": "   "}, timeout=5)
+            self.assertFalse(r.json()["ok"])
+            time.sleep(0.1)
+        f.assert_not_called()
+
+    def test_ask_ui_present(self):
+        html = requests.get(self.url + "/", timeout=5).text
+        self.assertIn('id="askbox"', html)
+        self.assertIn("function ask(", html)
+
+
+class TestRequestAudit(unittest.TestCase):
+    """log_requests writes the outgoing request (no key) to the log."""
+
+    def setUp(self):
+        self.srv, url = serve(FakeOllama)
+        self._u = va.OLLAMA_URL
+        va.OLLAMA_URL = url
+
+    def tearDown(self):
+        va.OLLAMA_URL = self._u
+        self.srv.shutdown()
+
+    def test_request_logged_when_enabled(self):
+        import logging
+        import io
+        buf = io.StringIO()
+        h = logging.StreamHandler(buf)
+        va.log.addHandler(h)
+        old = va.LOG_REQUESTS
+        va.LOG_REQUESTS = True
+        try:
+            va.ask_llm("secret question", engine="offline")
+        finally:
+            va.LOG_REQUESTS = old
+            va.log.removeHandler(h)
+        out = buf.getvalue()
+        self.assertIn("[request]", out)
+        self.assertIn("secret question", out)   # the message is logged
+        self.assertNotIn("Authorization", out)  # never the key/header
+
+
 class TestSnapshotContract(unittest.TestCase):
     """The state snapshot must always carry every field the UIs read."""
 

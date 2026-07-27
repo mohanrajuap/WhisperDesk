@@ -219,9 +219,23 @@ accident.
   `kubectl`, `pod`, `ingress`). A `{"Topic": "comma, terms"}` map — extend it
   for your own topics.
 
+**Ask from the phone.** There's a text box at the top of the answer area — type
+a question or follow-up and hit **Ask** (or Enter). It runs through the same
+topic/mode/engine pipeline, so you can drive the whole app from your phone
+without touching the PC.
+
+**Follow-up chat.** Questions are threaded: the last few exchanges
+(`context_turns`, default 3) are sent along, so "and what about a tuple?" is
+understood in context. Use **Clear** to start a fresh conversation. (More turns
+= better memory but more tokens per question.)
+
 The **Answer** on the phone also has follow-up buttons — **Example**, **Explain
 more**, and **Simpler** — that re-ask the last question for a worked example, a
 fuller explanation, or a beginner-friendly version.
+
+**Audit what's sent.** Set `"log_requests": true` in `config.json` to log every
+outgoing LLM request (endpoint, model, params, and the full messages) to
+`voice_answer.log`. The API key lives in the HTTP header and is **never** logged.
 
 More phone niceties:
 - **Code blocks** — commands, code, and SQL render in a monospace card with
