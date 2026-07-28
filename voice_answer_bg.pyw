@@ -297,7 +297,8 @@ DEFAULT_CONFIG = {
     "online_model": "grok-4.5",
     # Live mode: continuously listen and auto-answer each spoken utterance.
     "live_threshold": 500,     # loudness above this counts as speech
-    "live_silence_ms": 1000,   # this much silence ends an utterance
+    "live_silence_ms": 800,    # this much silence ends an utterance (lower =
+    #                            faster response + less merging of rapid Qs)
     "live_min_ms": 500,        # ignore utterances shorter than this
     "live_max_ms": 7000,       # force-answer after this much continuous audio
     # Speed / accuracy tuning.
