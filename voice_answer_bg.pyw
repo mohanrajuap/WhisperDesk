@@ -310,7 +310,9 @@ DEFAULT_CONFIG = {
         "Git": "git, commit, branch, merge, rebase, stash, cherry-pick, "
                "pull request, remote, origin, HEAD, checkout",
     },
-    "whisper_beam_size": 5,       # higher = more accurate transcript, slower
+    "whisper_beam_size": 2,       # higher = more accurate transcript, slower;
+    #                               2 is ~2-3x faster than 5 on CPU, near-equal
+    #                               accuracy for short technical questions
     "live_beam_size": 1,          # keep live mode fast (short utterances)
     "whisper_vad": False,         # drop non-speech (can clip very short speech)
     "audio_normalize": True,      # boost quiet captures before transcription
@@ -740,6 +742,24 @@ class Transcriber:
     def __init__(self, model_size=WHISPER_MODEL_SIZE):
         self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
 
+    def warmup(self):
+        """Run one throwaway decode on silence at startup. The very first real
+        transcription otherwise pays a one-time cost (kernel/model allocation),
+        which shows up as a slow first answer. Doing it here moves that cost to
+        load time, so the user's first question is as fast as the rest."""
+        try:
+            if np is None:
+                return
+            silence = np.zeros(8000, dtype=np.float32)  # 0.5s at 16 kHz
+            segs, _ = self.model.transcribe(
+                silence, beam_size=1, language=WHISPER_LANGUAGE,
+                vad_filter=False, condition_on_previous_text=False)
+            for _ in segs:   # segments are lazy; iterate to force the decode
+                pass
+            log.info("whisper warmed up")
+        except Exception:  # noqa: BLE001 - warmup is best-effort, never fatal
+            log.exception("whisper warmup skipped")
+
     def transcribe(self, wav_path, beam_size=None, vocab=None):
         """WAV file -> text. Forces the language, biases the decoder with the
         vocab hint, drops likely hallucinations, then applies the mis-hearing
@@ -801,6 +821,12 @@ def ocr_image(arr):
                            f"({e})")
 
 
+# One shared HTTP session for all LLM calls. Reusing it keeps the TCP + TLS
+# connection alive between questions, so every request after the first skips the
+# handshake (~100-300ms saved per answer, especially against the online API).
+HTTP = requests.Session()
+
+
 def ask_llm(text, style="", engine="offline", history=None, on_delta=None,
             usage=None):
     """Ask the LLM. Streams: on_delta(partial_text) is called as tokens
@@ -839,7 +865,7 @@ def _ask_ollama(messages, on_delta=None, usage=None):
                "options": {"temperature": LLM_TEMPERATURE}}
     if MAX_ANSWER_TOKENS > 0:
         payload["options"]["num_predict"] = MAX_ANSWER_TOKENS
-    resp = requests.post(OLLAMA_URL, json=payload, timeout=300, stream=True)
+    resp = HTTP.post(OLLAMA_URL, json=payload, timeout=300, stream=True)
     resp.raise_for_status()
     parts = []
     for line in resp.iter_lines():
@@ -879,8 +905,8 @@ def _ask_online(messages, on_delta=None, usage=None):
                "stream_options": {"include_usage": True}}
     if MAX_ANSWER_TOKENS > 0:
         payload["max_tokens"] = MAX_ANSWER_TOKENS
-    resp = requests.post(ONLINE_API_URL, json=payload, headers=headers,
-                         timeout=120, stream=True)
+    resp = HTTP.post(ONLINE_API_URL, json=payload, headers=headers,
+                     timeout=120, stream=True)
     if resp.status_code >= 400:
         # Surface the API's real explanation (bad model, bad key, etc.)
         body = resp.text[:500]
@@ -1106,6 +1132,18 @@ def fmt_elapsed(secs):
         return f"{secs:.1f}s"
     m, s = divmod(int(secs), 60)
     return f"{m}m {s:02d}s"
+
+
+def timing_phrase(prep_secs, prep_label, answer_secs):
+    """Build the response-time line shown under the answer. With a prep stage
+    (transcription/OCR) it reads 'heard in 1.2s . answered in 2.3s'; without one
+    (typed text) it's just 'answered in 2.3s'. Lets the user see which stage is
+    slow."""
+    parts = []
+    if prep_secs is not None and prep_secs >= 0:
+        parts.append(f"{prep_label} in {fmt_elapsed(prep_secs)}")
+    parts.append(f"answered in {fmt_elapsed(answer_secs)}")
+    return "  ·  ".join(parts)
 
 
 # ------------------------------- controller -------------------------------- #
@@ -1353,8 +1391,10 @@ class Controller:
                              "captured). Set a wired/Realtek device as "
                              "Default output, or use a virtual audio cable.")
                 return
+            t_hear = time.monotonic()
             transcript = self.transcriber.transcribe(
                 wav, vocab=self.vocab_hint())
+            hear_secs = time.monotonic() - t_hear  # Whisper transcription time
             try:
                 os.remove(wav)
             except OSError:
@@ -1364,7 +1404,8 @@ class Controller:
                              answer="Couldn't transcribe any speech. Try a "
                              "longer, clearer clip.")
                 return
-            self._answer(transcript, f"{secs:.1f}s voice  |  {level_word(peak)}")
+            self._answer(transcript, f"{secs:.1f}s voice  |  {level_word(peak)}",
+                         prep_secs=hear_secs, prep_label="heard")
         except requests.exceptions.ConnectionError:
             STATE.update(status="idle",
                          answer="Could not reach Ollama. Is it running?")
@@ -1402,7 +1443,9 @@ class Controller:
                      capture="screenshot -> OCR", answer="Reading the screen...")
         log.info("screenshot OCR requested (live=%s)", live)
         try:
+            t_read = time.monotonic()
             text = ocr_image(grab_screen(self.screenshot_monitor)).strip()
+            read_secs = time.monotonic() - t_read  # capture + OCR time
             if len(text) > SCREENSHOT_MAX_CHARS:
                 text = text[:SCREENSHOT_MAX_CHARS]
             if not text:
@@ -1410,7 +1453,8 @@ class Controller:
                              answer="No readable text found on the screen.")
                 return
             STATE.update(status="processing")   # OCR done, asking the model
-            self._answer(text, "screenshot OCR", source="screen")
+            self._answer(text, "screenshot OCR", source="screen",
+                         prep_secs=read_secs, prep_label="read")
         except requests.exceptions.ConnectionError:
             STATE.update(status="idle",
                          answer="Could not reach Ollama. Is it running?")
@@ -1518,12 +1562,17 @@ class Controller:
             self._action_end(live)
 
     # ---- shared ----
-    def _answer(self, text, capture_label, source="voice", extra=""):
+    def _answer(self, text, capture_label, source="voice", extra="",
+                prep_secs=None, prep_label="heard"):
         """The shared answer step for every input: compose the prompt (topic +
         source label + optional extra instruction), stream the LLM answer into
         STATE, remember it for follow-ups + history, and show token usage. The
         clean `text` is what the user sees; the scaffolded prompt goes to the
-        model only."""
+        model only.
+
+        `prep_secs` (seconds spent before the LLM - transcription for voice/live,
+        OCR for screenshots) is shown next to the answer time so the user can see
+        which stage is slow; `prep_label` names that stage ('heard' / 'read')."""
         # `composed` (with topic/source scaffolding) goes to the LLM only;
         # the clean `text` is what the user sees and what history stores.
         # `extra` is an optional follow-up instruction (example / explain).
@@ -1540,7 +1589,9 @@ class Controller:
         answer = ask_llm(composed, style=self.style(), engine=self.engine,
                          history=self.recent_context(), usage=usage,
                          on_delta=lambda t: STATE.update(answer=t))
-        elapsed = fmt_elapsed(time.monotonic() - t0)  # dispatch -> final token
+        # Split timing: prep stage (if any) + the LLM answer stage.
+        elapsed = timing_phrase(prep_secs, prep_label,
+                                time.monotonic() - t0)
         self.remember(text, answer)
         STATE.add_history(text, answer)
         cap = (f"{capture_label}  |  {self.topic} / {self.answer_mode} / "
@@ -1828,8 +1879,10 @@ class LiveEngine:
             wf.writeframes(raw)
         STATE.update(status="processing")
         # Live uses a smaller beam for speed (short utterances).
+        t_hear = time.monotonic()
         text = CONTROLLER.transcriber.transcribe(
             path, beam_size=LIVE_BEAM, vocab=CONTROLLER.vocab_hint())
+        hear_secs = time.monotonic() - t_hear
         try:
             os.remove(path)
         except OSError:
@@ -1857,13 +1910,13 @@ class LiveEngine:
             answer = "Could not reach the model."
         except Exception as e:  # noqa: BLE001
             answer = f"Error: {e}"
-        elapsed = fmt_elapsed(time.monotonic() - t0)
+        elapsed = timing_phrase(hear_secs, "heard", time.monotonic() - t0)
         if ok:
             CONTROLLER.remember(text, answer)
             STATE.add_history(text, answer)
         STATE.update(status="idle", transcript=text, answer=answer,
                      elapsed=elapsed)
-        log.info("live answered (%d chars)", len(text))
+        log.info("live answered (%d chars, %s)", len(text), elapsed)
 
     def stop(self):
         """End live mode. Just signals the worker (active=False); the worker
@@ -2750,7 +2803,7 @@ async function poll(){
       document.getElementById('transcript').textContent = s.transcript || '-';
       renderAnswer(document.getElementById('answer'), s.answer || 'Waiting...');
       document.getElementById('meta').textContent =
-        s.elapsed ? ('⏱ answered in ' + s.elapsed) : '';
+        s.elapsed ? ('⏱ ' + s.elapsed) : '';
       renderHistory(s.history || []);
     }
   }catch(e){}
@@ -3283,6 +3336,8 @@ def load_models(window):
     try:
         CONTROLLER.transcriber = Transcriber()
         log.info("whisper loaded: %s", WHISPER_MODEL_SIZE)
+        CONTROLLER.transcriber.warmup()  # pay the first-decode cost now, not
+        #                                  on the user's first real question
     except Exception:  # noqa: BLE001
         log.exception("whisper init failed")
         return

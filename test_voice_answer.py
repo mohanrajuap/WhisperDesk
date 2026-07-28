@@ -1193,9 +1193,48 @@ class TestFmtElapsed(unittest.TestCase):
         finally:
             va.OLLAMA_URL, va.CONTROLLER.engine = u, e
             srv.shutdown()
-        self.assertTrue(va.STATE.snapshot()["elapsed"])
+        elapsed = va.STATE.snapshot()["elapsed"]
+        self.assertTrue(elapsed)
+        self.assertIn("answered in", elapsed)   # typed text: no prep stage
         self.assertIn('id="meta"', va.PHONE_HTML)
         self.assertIn("s.elapsed", va.PHONE_HTML)
+
+
+class TestTimingPhrase(unittest.TestCase):
+    """The split response-time line: prep stage (heard/read) + answer stage."""
+
+    def test_answer_only_when_no_prep(self):
+        self.assertEqual(va.timing_phrase(None, "heard", 2.3),
+                         "answered in 2.3s")
+
+    def test_prep_and_answer_split(self):
+        out = va.timing_phrase(1.2, "heard", 2.3)
+        self.assertIn("heard in 1.2s", out)
+        self.assertIn("answered in 2.3s", out)
+
+    def test_read_label_for_screenshots(self):
+        self.assertIn("read in 0.4s", va.timing_phrase(0.4, "read", 1.0))
+
+
+class TestHttpSessionReuse(unittest.TestCase):
+    """LLM calls must go through the shared keep-alive session, not a fresh
+    connection each time."""
+
+    def test_shared_session_exists(self):
+        self.assertIsInstance(va.HTTP, requests.Session)
+
+
+class TestWarmup(unittest.TestCase):
+    """Transcriber must expose a best-effort warmup that never raises."""
+
+    def test_warmup_is_safe_without_numpy(self):
+        # warmup swallows all errors; calling it on a stub model must not raise.
+        class _Stub:
+            def transcribe(self, *a, **k):
+                raise RuntimeError("boom")
+        t = va.Transcriber.__new__(va.Transcriber)
+        t.model = _Stub()
+        t.warmup()  # must not propagate
 
 
 class TestConfigConsistency(unittest.TestCase):
