@@ -67,7 +67,7 @@ class FakeOllama(BaseHTTPRequestHandler):
 class FakeSSE(BaseHTTPRequestHandler):
     """Speaks the OpenAI-compatible SSE streaming protocol."""
     last_payload = None
-    body_mode = "sse"  # sse | json | error
+    body_mode = "sse"  # sse | json | error | reasoning
 
     def log_message(self, *args):
         pass
@@ -85,6 +85,16 @@ class FakeSSE(BaseHTTPRequestHandler):
         if FakeSSE.body_mode == "json":  # endpoint that ignores stream=True
             body = {"choices": [{"message": {"content": "plain answer"}}]}
             self.wfile.write(json.dumps(body).encode())
+            return
+        if FakeSSE.body_mode == "reasoning":
+            # A reasoning model that spends the whole token budget "thinking"
+            # and hits the length cap before emitting any answer content.
+            for piece in ("Let me", " think", " about this"):
+                data = {"choices": [{"delta": {"reasoning_content": piece}}]}
+                self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
+            done = {"choices": [{"delta": {}, "finish_reason": "length"}]}
+            self.wfile.write(f"data: {json.dumps(done)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
             return
         for piece in ("Hi", " there"):
             data = {"choices": [{"delta": {"content": piece}}]}
@@ -594,6 +604,21 @@ class TestOnlineClient(unittest.TestCase):
         va.ONLINE_API_KEY = ""
         out = va.ask_llm("hello", engine="online")
         self.assertIn("API key", out)
+
+    def test_reasoning_only_gives_graceful_message(self):
+        # Regression: a reasoning model that uses the whole token cap on
+        # 'reasoning_content' and hits finish_reason=length must NOT surface
+        # the raw "Unexpected API response:" dump - it should explain the cap.
+        FakeSSE.body_mode = "reasoning"
+        out = va.ask_llm("do the thing", engine="online", max_tokens=50)
+        self.assertNotIn("Unexpected API response", out)
+        self.assertIn("ran out of answer length", out)
+
+    def test_reasoning_content_not_shown_as_answer(self):
+        # The hidden chain-of-thought must never be presented as the answer.
+        FakeSSE.body_mode = "reasoning"
+        out = va.ask_llm("do the thing", engine="online")
+        self.assertNotIn("Let me think", out)
 
 
 class FakeTags(BaseHTTPRequestHandler):

@@ -257,12 +257,15 @@ DEFAULT_CONFIG = {
                  "so the user can learn it well.",
     },
     # Optional per-mode cap on answer length (tokens). A mode listed here
-    # overrides max_answer_tokens; modes not listed use the global cap. Shorter
-    # caps also make answers finish faster (less to generate).
+    # overrides max_answer_tokens; modes not listed use the global cap.
+    # NOTE: for reasoning models (deepseek-v4) this budget also covers the
+    # model's hidden "thinking", so caps must be high enough to leave room for
+    # an answer after it thinks - otherwise you get an empty reply. Answer
+    # *brevity* is enforced by the mode's prompt, not by a tiny cap.
     "answer_mode_tokens": {
-        "Crisp Interview": 150,
-        "Normal Interview": 350,
-        "Study": 800,
+        "Crisp Interview": 1200,
+        "Normal Interview": 1500,
+        "Study": 2500,
     },
     # Engine: "offline" uses local Ollama, "online" uses a cloud API (Grok/xAI
     # or any OpenAI-compatible endpoint).
@@ -942,7 +945,9 @@ def _ask_online(messages, on_delta=None, usage=None, cap=None):
         return (f"Online API error {resp.status_code} "
                 f"(model='{ONLINE_MODEL}'): {body[:300]}")
     parts = []
-    raw_lines = []  # kept in case the endpoint ignores stream=True
+    raw_lines = []       # kept in case the endpoint ignores stream=True
+    reasoning_seen = False   # reasoning models stream 'reasoning_content' first
+    finish = None            # 'stop' = done, 'length' = hit the token cap
     for line in resp.iter_lines():
         if not line:
             continue
@@ -964,13 +969,31 @@ def _ask_online(messages, on_delta=None, usage=None, cap=None):
                          total=u.get("total_tokens"))
         choices = obj.get("choices") or []
         if choices:
-            piece = (choices[0].get("delta", {}) or {}).get("content") or ""
+            ch0 = choices[0]
+            delta = ch0.get("delta", {}) or {}
+            # Reasoning models (e.g. deepseek-v4) emit the chain-of-thought in
+            # 'reasoning_content' before any real answer. We don't show that,
+            # but we note it so we can explain an empty answer below.
+            if delta.get("reasoning_content"):
+                reasoning_seen = True
+            if ch0.get("finish_reason"):
+                finish = ch0["finish_reason"]
+            piece = delta.get("content") or ""
             if piece:
                 parts.append(piece)
                 if on_delta:
                     on_delta("".join(parts))
     if parts:
         return "".join(parts).strip()
+    # No answer text arrived. Explain *why* instead of dumping raw bytes.
+    if finish == "length" or reasoning_seen:
+        # The token cap was used up before the model produced an answer -
+        # typically a reasoning model that spent the whole budget thinking.
+        log.warning("online: no answer content (finish=%s reasoning=%s) - "
+                    "token cap likely too low", finish, reasoning_seen)
+        return ("The model ran out of answer length while thinking and never "
+                "reached an answer. Try a longer mode (Normal Interview / "
+                "Study), or ask more specifically.")
     try:  # non-streaming fallback: whole body was one JSON object
         data = json.loads("".join(raw_lines))
         return data["choices"][0]["message"]["content"].strip()
