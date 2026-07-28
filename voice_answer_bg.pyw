@@ -155,7 +155,9 @@ DEFAULT_CONFIG = {
     "text_key": "caps lock",       # hold this to type
     "hold_seconds": 0.8,           # how long to hold before it activates
     "enters_to_send": 2,           # presses of Enter that end typing
-    "whisper_model": "base",       # tiny | base | small
+    "whisper_model": "base",       # tiny | base | small.en | small | medium.en
+    #                                base is fast on CPU (~0.8s/utterance);
+    #                                small.en is ~2.4x slower but more accurate
     "ollama_model": "llama3.2:3b",
     "ollama_url": "http://localhost:11434/api/chat",
     "web_port": 8600,
