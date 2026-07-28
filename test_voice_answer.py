@@ -1152,8 +1152,9 @@ class TestSnapshotContract(unittest.TestCase):
         s = va.STATE.snapshot()
         for key in ("version", "mode", "status", "role", "roles", "topic",
                     "topics", "answer_mode", "answer_modes", "engine",
-                    "engines", "capture", "transcript", "answer", "history",
-                    "muted", "mouse_control", "screenshot_monitor", "monitors"):
+                    "engines", "capture", "transcript", "answer", "elapsed",
+                    "history", "muted", "mouse_control", "screenshot_monitor",
+                    "monitors"):
             self.assertIn(key, s, key)
 
     def test_types_sane(self):
@@ -1163,6 +1164,38 @@ class TestSnapshotContract(unittest.TestCase):
         self.assertIsInstance(s["history"], list)
         self.assertIsInstance(s["muted"], bool)
         self.assertIsInstance(s["monitors"], int)
+        self.assertIsInstance(s["elapsed"], str)
+
+
+class TestFmtElapsed(unittest.TestCase):
+    """Response-time formatting shown below each answer."""
+
+    def test_seconds(self):
+        self.assertEqual(va.fmt_elapsed(2.34), "2.3s")
+        self.assertEqual(va.fmt_elapsed(0.0), "0.0s")
+
+    def test_minutes(self):
+        self.assertEqual(va.fmt_elapsed(75), "1m 15s")
+        self.assertEqual(va.fmt_elapsed(605), "10m 05s")
+
+    def test_bad_input_is_blank(self):
+        self.assertEqual(va.fmt_elapsed(None), "")
+        self.assertEqual(va.fmt_elapsed(-3), "")
+
+    def test_answer_sets_elapsed(self):
+        # A full answer through answer_text() must leave a non-empty elapsed on
+        # STATE, and the phone UI must have the meta line + poll wiring to show it.
+        srv, url = serve(FakeOllama)
+        u, e = va.OLLAMA_URL, va.CONTROLLER.engine
+        va.OLLAMA_URL, va.CONTROLLER.engine, va.CONTROLLER.busy = url, "offline", False
+        try:
+            va.CONTROLLER.answer_text("what is a pointer")
+        finally:
+            va.OLLAMA_URL, va.CONTROLLER.engine = u, e
+            srv.shutdown()
+        self.assertTrue(va.STATE.snapshot()["elapsed"])
+        self.assertIn('id="meta"', va.PHONE_HTML)
+        self.assertIn("s.elapsed", va.PHONE_HTML)
 
 
 class TestConfigConsistency(unittest.TestCase):

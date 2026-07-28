@@ -1012,6 +1012,7 @@ class State:
         self.capture = ""
         self.transcript = ""
         self.answer = ""
+        self.elapsed = ""        # response time of the last answer, e.g. "2.3s"
         self.history = self._load_history()  # persists across restarts
         self.muted = False        # when True, audio is not sent to the model
         self.mouse_control = MOUSE_CONTROL_DEFAULT
@@ -1073,6 +1074,7 @@ class State:
                 "answer_modes": ANSWER_MODE_NAMES, "engine": self.engine,
                 "engines": ENGINE_NAMES, "capture": self.capture,
                 "transcript": self.transcript, "answer": self.answer,
+                "elapsed": self.elapsed,
                 "history": [dict(h) for h in self.history],
                 "muted": self.muted, "mouse_control": self.mouse_control,
                 "screenshot_monitor": self.screenshot_monitor,
@@ -1093,6 +1095,17 @@ def level_word(peak):
     if peak < 4000:
         return "quiet"
     return "good"
+
+
+def fmt_elapsed(secs):
+    """Human label for how long an answer took (from dispatch to the final
+    token). Under a minute shows one decimal ('2.3s'); longer shows 'm ss'."""
+    if secs is None or secs < 0:
+        return ""
+    if secs < 60:
+        return f"{secs:.1f}s"
+    m, s = divmod(int(secs), 60)
+    return f"{m}m {s:02d}s"
 
 
 # ------------------------------- controller -------------------------------- #
@@ -1521,20 +1534,26 @@ class Controller:
             composed = composed + "\n\n" + extra
         STATE.update(capture=f"{capture_label}  |  {self.topic} / "
                      f"{self.answer_mode} / {self.engine}",
-                     transcript=text, answer="Thinking...")
+                     transcript=text, answer="Thinking...", elapsed="")
         usage = {}
+        t0 = time.monotonic()  # start timing right before dispatch to the LLM
         answer = ask_llm(composed, style=self.style(), engine=self.engine,
                          history=self.recent_context(), usage=usage,
                          on_delta=lambda t: STATE.update(answer=t))
+        elapsed = fmt_elapsed(time.monotonic() - t0)  # dispatch -> final token
         self.remember(text, answer)
         STATE.add_history(text, answer)
         cap = (f"{capture_label}  |  {self.topic} / {self.answer_mode} / "
                f"{self.engine}")
         if usage.get("total"):
             cap += f"  |  {usage['total']} tokens"
-        STATE.update(status="idle", transcript=text, answer=answer, capture=cap)
-        log.info("answered ok (topic=%s mode=%s engine=%s tokens=%s)",
-                 self.topic, self.answer_mode, self.engine, usage.get("total"))
+        if elapsed:
+            cap += f"  |  {elapsed}"
+        STATE.update(status="idle", transcript=text, answer=answer, capture=cap,
+                     elapsed=elapsed)
+        log.info("answered ok (topic=%s mode=%s engine=%s tokens=%s time=%s)",
+                 self.topic, self.answer_mode, self.engine,
+                 usage.get("total"), elapsed)
 
 
 CONTROLLER = Controller()
@@ -1822,10 +1841,12 @@ class LiveEngine:
         CONTROLLER.last_source = "voice"
         composed = CONTROLLER.compose(text)
         STATE.update(status="processing", transcript=text,
-                     answer="Thinking...",
+                     answer="Thinking...", elapsed="",
                      capture=f"live  |  {CONTROLLER.topic} / "
                      f"{CONTROLLER.answer_mode} / {CONTROLLER.engine}")
         ok = False
+        elapsed = ""
+        t0 = time.monotonic()
         try:
             answer = ask_llm(composed, style=CONTROLLER.style(),
                              engine=CONTROLLER.engine,
@@ -1836,10 +1857,12 @@ class LiveEngine:
             answer = "Could not reach the model."
         except Exception as e:  # noqa: BLE001
             answer = f"Error: {e}"
+        elapsed = fmt_elapsed(time.monotonic() - t0)
         if ok:
             CONTROLLER.remember(text, answer)
             STATE.add_history(text, answer)
-        STATE.update(status="idle", transcript=text, answer=answer)
+        STATE.update(status="idle", transcript=text, answer=answer,
+                     elapsed=elapsed)
         log.info("live answered (%d chars)", len(text))
 
     def stop(self):
@@ -2360,6 +2383,9 @@ PHONE_HTML = """<!doctype html>
   #answer{ padding:15px 16px 18px; font-size:19px; line-height:1.6;
            white-space:pre-wrap; word-wrap:break-word; min-height:56px; }
   #answer span{ white-space:pre-wrap; }
+  .meta{ padding:0 16px 12px; font-size:12.5px; color:var(--muted);
+         min-height:0; }
+  .meta:empty{ display:none; }
   .head .acts{ margin-left:auto; display:flex; gap:6px; }
   .acts .act{ margin-left:0; }
   .act.sm{ padding:6px 9px; }
@@ -2460,6 +2486,7 @@ PHONE_HTML = """<!doctype html>
           <button class="act" onclick="copyAnswer()">Copy</button>
         </span></div>
       <div id="answer">Waiting... use Right Ctrl (talk) or the keyboard on the PC.</div>
+      <div id="meta" class="meta"></div>
     </section>
 
     <div class="row followups">
@@ -2722,6 +2749,8 @@ async function poll(){
       document.getElementById('capture').textContent = s.capture || 'Nothing yet.';
       document.getElementById('transcript').textContent = s.transcript || '-';
       renderAnswer(document.getElementById('answer'), s.answer || 'Waiting...');
+      document.getElementById('meta').textContent =
+        s.elapsed ? ('⏱ answered in ' + s.elapsed) : '';
       renderHistory(s.history || []);
     }
   }catch(e){}
