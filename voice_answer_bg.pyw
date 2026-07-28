@@ -224,6 +224,24 @@ DEFAULT_CONFIG = {
         "MT messages": "This is a question about SWIFT MT message types (e.g. "
                        "MT103, MT202). Explain the fields and formats "
                        "precisely.",
+        # --- Testing / QA automation stack ---
+        "Selenium": "This is a Selenium WebDriver test-automation question "
+                    "(usually Java). Give exact code with locators "
+                    "(id/name/CSS/XPath), explicit waits (WebDriverWait / "
+                    "ExpectedConditions), and Page Object Model patterns where "
+                    "relevant.",
+        "TestNG": "This is a TestNG question (Java test framework). Give code "
+                  "using TestNG annotations (@Test, @BeforeMethod, "
+                  "@DataProvider, groups, priority), assertions (Assert.*), and "
+                  "testng.xml suite configuration where relevant.",
+        "Maven": "This is an Apache Maven question (Java build tool). Give exact "
+                 "commands (e.g. mvn clean test) and pom.xml configuration - "
+                 "dependencies, plugins (surefire/failsafe), profiles - where "
+                 "relevant.",
+        "Cucumber": "This is a Cucumber BDD question. Give Gherkin feature files "
+                    "(Feature/Scenario/Given/When/Then), step definitions "
+                    "(Cucumber-JVM in Java), and runner/glue configuration "
+                    "where relevant.",
     },
     # Role groups the topics. Selecting a role filters the Topic dropdown.
     "default_role": "Developer",
@@ -236,6 +254,8 @@ DEFAULT_CONFIG = {
                     "Shell scripting", "SWIFT", "MT messages", "Docker/DevOps",
                     "Kubernetes", "CI/CD", "Terraform", "Ansible", "Jenkins",
                     "AWS", "Azure", "Linux admin", "Git"],
+        "Testing": ["General", "Java", "Selenium", "TestNG", "Maven",
+                    "Cucumber", "SQL"],
     },
     "default_answer_mode": "General",
     # Answer style, added to the system prompt.
@@ -327,6 +347,20 @@ DEFAULT_CONFIG = {
                        "field 50, field 59, tag, block, narrative",
         "Git": "git, commit, branch, merge, rebase, stash, cherry-pick, "
                "pull request, remote, origin, HEAD, checkout",
+        "Selenium": "Selenium, WebDriver, ChromeDriver, findElement, By.id, "
+                    "By.xpath, CSS selector, XPath, WebDriverWait, "
+                    "ExpectedConditions, explicit wait, implicit wait, "
+                    "Page Object Model, Actions, headless, TestNG",
+        "TestNG": "TestNG, Test annotation, BeforeMethod, AfterMethod, "
+                  "BeforeClass, DataProvider, BeforeSuite, assertion, Assert, "
+                  "assertEquals, priority, groups, testng.xml, parallel, "
+                  "listener",
+        "Maven": "Maven, pom.xml, dependency, artifact, groupId, artifactId, "
+                 "plugin, surefire, failsafe, mvn clean, mvn test, mvn install, "
+                 "lifecycle, phase, profile, repository, snapshot",
+        "Cucumber": "Cucumber, Gherkin, feature, scenario, Given, When, Then, "
+                    "And, step definition, glue, runner, tag, scenario outline, "
+                    "examples, hooks, Cucumber-JVM",
     },
     "whisper_beam_size": 2,       # higher = more accurate transcript, slower;
     #                               2 is ~2-3x faster than 5 on CPU, near-equal

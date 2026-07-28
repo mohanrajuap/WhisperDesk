@@ -1337,6 +1337,34 @@ class TestConfigConsistency(unittest.TestCase):
             self.assertIsInstance(ctx, str, name)
 
 
+class TestTestingSection(unittest.TestCase):
+    """The Testing role and its QA-automation topics are wired up."""
+
+    def test_testing_role_present(self):
+        self.assertIn("Testing", va.ROLES)
+
+    def test_testing_role_has_stack(self):
+        for t in ("Java", "Selenium", "TestNG", "Maven", "Cucumber", "SQL"):
+            self.assertIn(t, va.ROLES["Testing"], t)
+
+    def test_new_topics_exist_with_context(self):
+        for t in ("Selenium", "TestNG", "Maven", "Cucumber"):
+            self.assertIn(t, va.TOPICS, t)
+            self.assertTrue(va.TOPICS[t].strip(), t)   # non-empty prompt
+
+    def test_new_topics_have_vocab(self):
+        for t in ("Selenium", "TestNG", "Maven", "Cucumber"):
+            self.assertIn(t, va.TOPIC_VOCAB, t)
+
+    def test_selenium_vocab_reaches_hint(self):
+        va.CONTROLLER.set_topic("Selenium")
+        try:
+            hint = va.CONTROLLER.vocab_hint()
+            self.assertIn("WebDriver", hint)
+        finally:
+            va.CONTROLLER.set_topic(va.DEFAULT_TOPIC)
+
+
 class TestLevelWord(unittest.TestCase):
     def test_buckets(self):
         self.assertEqual(va.level_word(None), "unknown")
