@@ -1173,7 +1173,16 @@ class TestAskEndpoint(unittest.TestCase):
                               json={"text": "what is a closure"}, timeout=5)
             self.assertTrue(r.json()["ok"])
             time.sleep(0.15)                 # runs in a thread
-        f.assert_called_once_with("what is a closure")
+        f.assert_called_once_with("what is a closure", fresh=False)
+
+    def test_ask_fresh_routes_with_fresh_true(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "answer_text") as f:
+            r = requests.post(self.url + "/ask?fresh=1",
+                              json={"text": "new question"}, timeout=5)
+            self.assertTrue(r.json()["ok"])
+            time.sleep(0.15)
+        f.assert_called_once_with("new question", fresh=True)
 
     def test_ask_empty_is_ignored(self):
         import unittest.mock as mock
@@ -1187,6 +1196,35 @@ class TestAskEndpoint(unittest.TestCase):
         html = requests.get(self.url + "/", timeout=5).text
         self.assertIn('id="askbox"', html)
         self.assertIn("function ask(", html)
+        self.assertIn('class="btn asknew"', html)   # red New button
+        self.assertIn("ask(true)", html)            # fresh path wired
+
+
+class TestFreshAsk(unittest.TestCase):
+    """The red 'New' button answers a standalone question: it drops the
+    follow-up context so the prior chat isn't sent."""
+
+    def setUp(self):
+        self.srv, url = serve(FakeOllama)
+        self._u, self._e = va.OLLAMA_URL, va.CONTROLLER.engine
+        va.OLLAMA_URL, va.CONTROLLER.engine, va.CONTROLLER.busy = url, "offline", False
+
+    def tearDown(self):
+        va.OLLAMA_URL, va.CONTROLLER.engine = self._u, self._e
+        va.CONTROLLER.context = []
+        self.srv.shutdown()
+
+    def test_fresh_clears_prior_context(self):
+        va.CONTROLLER.context = [("old q", "old a")]
+        va.CONTROLLER.answer_text("brand new question", fresh=True)
+        # After a fresh ask, context holds only the new turn, not the old one.
+        self.assertNotIn(("old q", "old a"), va.CONTROLLER.context)
+
+    def test_follow_up_keeps_prior_context(self):
+        va.CONTROLLER.context = [("old q", "old a")]
+        va.CONTROLLER.answer_text("a follow up", fresh=False)
+        # A normal ask must NOT wipe the earlier turn (still a follow-up thread).
+        self.assertIn(("old q", "old a"), va.CONTROLLER.context)
 
 
 class TestRequestAudit(unittest.TestCase):

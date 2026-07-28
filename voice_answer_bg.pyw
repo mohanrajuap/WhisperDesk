@@ -1559,9 +1559,13 @@ class Controller:
             self._action_end(live)
 
     # ---- text ----
-    def answer_text(self, text):
+    def answer_text(self, text, fresh=False):
         """Answer a typed question (from PC text mode). Runs the normal
-        topic/mode/engine/context pipeline; preserves live mode if it's on."""
+        topic/mode/engine/context pipeline; preserves live mode if it's on.
+
+        `fresh=True` (the red 'New' button) starts a brand-new thread: the
+        prior Q&A is NOT sent as context, so the question is answered on its own
+        instead of as a follow-up. Any later follow-ups build on this one."""
         with self._lock:
             if self.busy:
                 # Don't silently drop the question - tell the user why.
@@ -1569,6 +1573,8 @@ class Controller:
                              "please wait and send again.")
                 return
             self.busy = True
+        if fresh:
+            self.context = []   # drop follow-up history -> a standalone question
         live = self._action_start()
         STATE.update(status="processing", mode=self.mode)
         log.info("text input -> %d chars (topic=%s, mode=%s)", len(text),
@@ -2560,6 +2566,8 @@ PHONE_HTML = """<!doctype html>
   #askbox::placeholder{ color:var(--faint); }
   .btn.ask{ flex:none; padding:0 22px;
             background:linear-gradient(135deg,var(--accent2),var(--accent)); }
+  .btn.asknew{ flex:none; padding:0 16px; color:#fff; border-color:transparent;
+               background:linear-gradient(135deg,#dc2626,#ef4444); }
 
   details.inputbox{ margin:14px 6px 0; font-size:12.5px; }
   details.inputbox summary{ cursor:pointer; padding:6px 0; list-style:none; color:var(--muted); }
@@ -2623,7 +2631,10 @@ PHONE_HTML = """<!doctype html>
       <input id="askbox" type="text" autocomplete="off"
              placeholder="Type a question or follow-up..."
              onkeydown="if(event.key==='Enter')ask()">
-      <button class="btn ask" onclick="ask()">Ask</button>
+      <button class="btn ask" onclick="ask()"
+              title="Ask as a follow-up (keeps chat context)">Ask</button>
+      <button class="btn asknew" onclick="ask(true)"
+              title="Ask as a NEW question (ignore previous context)">New</button>
     </div>
     <div id="transcript" class="qline">-</div>
 
@@ -2773,13 +2784,16 @@ async function screenshot(){
   try{ await fetch('/screenshot', {method:'POST'}); }catch(e){}
   poll();
 }
-async function ask(){
+async function ask(fresh){
   const inp = document.getElementById('askbox');
   const t = (inp.value || '').trim();
   if (!t) return;
   inp.value = '';
   document.getElementById('answer').textContent = 'Thinking...';
-  try{ await fetch('/ask', {method:'POST',
+  // fresh=true (red New button) answers as a standalone question, not a
+  // follow-up, by dropping the prior chat context server-side.
+  const url = fresh ? '/ask?fresh=1' : '/ask';
+  try{ await fetch(url, {method:'POST',
        headers:{'Content-Type':'application/json'},
        body: JSON.stringify({text: t})}); }catch(e){}
   poll();
@@ -2951,6 +2965,9 @@ class Handler(BaseHTTPRequestHandler):
         name = (q.get("name") or [""])[0]
         if self.path.startswith("/ask"):
             # Type a question / follow-up from the phone (body: {"text": "..."}).
+            # ?fresh=1 (the red 'New' button) answers it as a standalone
+            # question, not a follow-up (drops the prior chat context).
+            fresh = (q.get("fresh") or ["0"])[0] in ("1", "true")
             n = int(self.headers.get("Content-Length", 0) or 0)
             raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
             try:
@@ -2959,8 +2976,9 @@ class Handler(BaseHTTPRequestHandler):
                 text = raw
             text = (text or "").strip()
             if text:
-                threading.Thread(target=lambda: CONTROLLER.answer_text(text),
-                                 daemon=True).start()
+                threading.Thread(
+                    target=lambda: CONTROLLER.answer_text(text, fresh=fresh),
+                    daemon=True).start()
             self._send(200, json.dumps({"ok": bool(text)}), "application/json")
             return
         if self.path.startswith("/role"):
