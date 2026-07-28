@@ -241,13 +241,28 @@ DEFAULT_CONFIG = {
     # Answer style, added to the system prompt.
     "answer_modes": {
         "General": "",
-        "Interview": "Answer concisely, as if speaking aloud in a job "
-                     "interview: give the direct answer first in 1-2 sentences, "
-                     "then at most 2-3 short points. Keep it brief; avoid long "
-                     "explanations or big code dumps unless essential.",
+        "Crisp Interview": "Answer as briefly and precisely as possible: state "
+                           "the direct answer in 1-2 short sentences and stop. "
+                           "No preamble, no restating the question, no extra "
+                           "points, no examples or code unless the question is "
+                           "explicitly about code. Give only the single most "
+                           "important, correct fact.",
+        "Normal Interview": "Answer concisely, as if speaking aloud in a job "
+                            "interview: give the direct answer first in 1-2 "
+                            "sentences, then at most 2-3 short points. Keep it "
+                            "brief; avoid long explanations or big code dumps "
+                            "unless essential.",
         "Study": "Answer in a thorough, educational way: explain the concept "
                  "clearly, give a simple example, and briefly say why it works "
                  "so the user can learn it well.",
+    },
+    # Optional per-mode cap on answer length (tokens). A mode listed here
+    # overrides max_answer_tokens; modes not listed use the global cap. Shorter
+    # caps also make answers finish faster (less to generate).
+    "answer_mode_tokens": {
+        "Crisp Interview": 150,
+        "Normal Interview": 350,
+        "Study": 800,
     },
     # Engine: "offline" uses local Ollama, "online" uses a cloud API (Grok/xAI
     # or any OpenAI-compatible endpoint).
@@ -429,6 +444,11 @@ ANSWER_MODE_NAMES = list(ANSWER_MODES.keys())
 DEFAULT_ANSWER_MODE = CFG.get("default_answer_mode") or ANSWER_MODE_NAMES[0]
 if DEFAULT_ANSWER_MODE not in ANSWER_MODES:
     DEFAULT_ANSWER_MODE = ANSWER_MODE_NAMES[0]
+# Per-mode answer-length caps (tokens). Only positive ints are kept; a mode
+# absent here falls back to the global MAX_ANSWER_TOKENS.
+ANSWER_MODE_TOKENS = {k: int(v) for k, v in
+                      (CFG.get("answer_mode_tokens", {}) or {}).items()
+                      if str(v).lstrip("-").isdigit() and int(v) > 0}
 
 ENGINE_NAMES = ["offline", "online"]
 DEFAULT_ENGINE = CFG.get("engine", "offline")
@@ -828,17 +848,20 @@ HTTP = requests.Session()
 
 
 def ask_llm(text, style="", engine="offline", history=None, on_delta=None,
-            usage=None):
+            usage=None, max_tokens=None):
     """Ask the LLM. Streams: on_delta(partial_text) is called as tokens
     arrive so the UI can show the answer while it's being generated.
     `history` is a list of (question, answer) pairs for follow-up context.
-    If `usage` is a dict, it is filled with token counts when available."""
+    If `usage` is a dict, it is filled with token counts when available.
+    `max_tokens` overrides the global answer-length cap (used by per-mode
+    caps, e.g. a short cap for Crisp Interview); None = the global cap."""
     system = SYSTEM_PROMPT + ((" " + style) if style else "")
     messages = [{"role": "system", "content": system}]
     for q, a in (history or []):
         messages.append({"role": "user", "content": q})
         messages.append({"role": "assistant", "content": a})
     messages.append({"role": "user", "content": text})
+    cap = MAX_ANSWER_TOKENS if max_tokens is None else max(0, int(max_tokens))
     if LOG_REQUESTS:
         # Audit: log exactly what leaves the machine. The API key lives in the
         # HTTP header (added later) and is never part of this, so it's safe.
@@ -847,24 +870,26 @@ def ask_llm(text, style="", engine="offline", history=None, on_delta=None,
         try:
             log.info("[request] POST %s model=%s temp=%s max_tokens=%s\n"
                      "messages=%s", endpoint, model, LLM_TEMPERATURE,
-                     MAX_ANSWER_TOKENS or "unlimited",
+                     cap or "unlimited",
                      json.dumps(messages, ensure_ascii=False))
         except Exception:  # noqa: BLE001
             pass
     if engine == "online":
-        return _ask_online(messages, on_delta, usage)
-    return _ask_ollama(messages, on_delta, usage)
+        return _ask_online(messages, on_delta, usage, cap)
+    return _ask_ollama(messages, on_delta, usage, cap)
 
 
-def _ask_ollama(messages, on_delta=None, usage=None):
+def _ask_ollama(messages, on_delta=None, usage=None, cap=None):
     """Offline path: stream a chat completion from a local Ollama server,
     calling on_delta with the growing text and filling `usage` with token
-    counts from the final 'done' chunk."""
+    counts from the final 'done' chunk. `cap` limits answer length (tokens)."""
+    if cap is None:
+        cap = MAX_ANSWER_TOKENS
     payload = {"model": OLLAMA_MODEL, "stream": True, "messages": messages,
                "keep_alive": OLLAMA_KEEP_ALIVE,
                "options": {"temperature": LLM_TEMPERATURE}}
-    if MAX_ANSWER_TOKENS > 0:
-        payload["options"]["num_predict"] = MAX_ANSWER_TOKENS
+    if cap > 0:
+        payload["options"]["num_predict"] = cap
     resp = HTTP.post(OLLAMA_URL, json=payload, timeout=300, stream=True)
     resp.raise_for_status()
     parts = []
@@ -890,11 +915,14 @@ def _ask_ollama(messages, on_delta=None, usage=None):
     return "".join(parts).strip()
 
 
-def _ask_online(messages, on_delta=None, usage=None):
+def _ask_online(messages, on_delta=None, usage=None, cap=None):
     """Online path: stream a chat completion from an OpenAI-compatible API
     (DeepSeek/Grok/Gemini/...). Parses SSE 'data:' chunks for tokens and the
     usage record; returns an error string (not an exception) on HTTP errors so
-    the message shows in the UI. Falls back to a non-streamed body if needed."""
+    the message shows in the UI. Falls back to a non-streamed body if needed.
+    `cap` limits answer length (tokens)."""
+    if cap is None:
+        cap = MAX_ANSWER_TOKENS
     if not ONLINE_API_KEY:
         return ("No online API key set. Add your key to config.json "
                 "(\"online_api_key\") and restart.")
@@ -903,8 +931,8 @@ def _ask_online(messages, on_delta=None, usage=None):
     payload = {"model": ONLINE_MODEL, "stream": True, "messages": messages,
                "temperature": LLM_TEMPERATURE,
                "stream_options": {"include_usage": True}}
-    if MAX_ANSWER_TOKENS > 0:
-        payload["max_tokens"] = MAX_ANSWER_TOKENS
+    if cap > 0:
+        payload["max_tokens"] = cap
     resp = HTTP.post(ONLINE_API_URL, json=payload, headers=headers,
                      timeout=120, stream=True)
     if resp.status_code >= 400:
@@ -1251,8 +1279,8 @@ class Controller:
             log.info("screenshot monitor set: %s", n)
 
     def set_answer_mode(self, name):
-        """Set the answer style (General/Interview/Study) appended to the
-        system prompt."""
+        """Set the answer style (General / Crisp Interview / Normal Interview /
+        Study) appended to the system prompt."""
         if name in ANSWER_MODES:
             self.answer_mode = name
             STATE.update(answer_mode=name)
@@ -1262,6 +1290,12 @@ class Controller:
         """The extra system-prompt text for the current answer mode ('' for
         General)."""
         return ANSWER_MODES.get(self.answer_mode, "")
+
+    def mode_max_tokens(self):
+        """The answer-length cap (tokens) for the current mode: a per-mode value
+        if configured (e.g. Crisp Interview = short + fast), else the global
+        MAX_ANSWER_TOKENS. None means 'use the global cap'."""
+        return ANSWER_MODE_TOKENS.get(self.answer_mode)
 
     def vocab_hint(self):
         """Base Whisper vocab plus extra terms for the current topic, so
@@ -1588,6 +1622,7 @@ class Controller:
         t0 = time.monotonic()  # start timing right before dispatch to the LLM
         answer = ask_llm(composed, style=self.style(), engine=self.engine,
                          history=self.recent_context(), usage=usage,
+                         max_tokens=self.mode_max_tokens(),
                          on_delta=lambda t: STATE.update(answer=t))
         # Split timing: prep stage (if any) + the LLM answer stage.
         elapsed = timing_phrase(prep_secs, prep_label,
@@ -1904,6 +1939,7 @@ class LiveEngine:
             answer = ask_llm(composed, style=CONTROLLER.style(),
                              engine=CONTROLLER.engine,
                              history=CONTROLLER.recent_context(),
+                             max_tokens=CONTROLLER.mode_max_tokens(),
                              on_delta=lambda t: STATE.update(answer=t))
             ok = True
         except requests.exceptions.ConnectionError:

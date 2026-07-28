@@ -1010,6 +1010,56 @@ class TestConfig(unittest.TestCase):
         self.assertGreaterEqual(va.HISTORY_MAX, 0)
 
 
+class TestAnswerModeTokens(unittest.TestCase):
+    """New Crisp / Normal interview modes and their per-mode length caps."""
+
+    def test_new_modes_present(self):
+        for m in ("Crisp Interview", "Normal Interview"):
+            self.assertIn(m, va.ANSWER_MODES)
+
+    def test_default_config_has_mode_tokens(self):
+        self.assertIn("answer_mode_tokens", va.DEFAULT_CONFIG)
+
+    def test_crisp_is_shorter_than_normal(self):
+        crisp = va.ANSWER_MODE_TOKENS.get("Crisp Interview")
+        normal = va.ANSWER_MODE_TOKENS.get("Normal Interview")
+        self.assertTrue(crisp and normal and crisp < normal)
+
+    def test_controller_resolves_mode_cap(self):
+        old = va.CONTROLLER.answer_mode
+        try:
+            va.CONTROLLER.answer_mode = "Crisp Interview"
+            self.assertEqual(va.CONTROLLER.mode_max_tokens(),
+                             va.ANSWER_MODE_TOKENS["Crisp Interview"])
+            va.CONTROLLER.answer_mode = "General"  # not capped -> global
+            self.assertIsNone(va.CONTROLLER.mode_max_tokens())
+        finally:
+            va.CONTROLLER.answer_mode = old
+
+    def test_override_reaches_ollama_payload(self):
+        srv, url = serve(FakeOllama)
+        old = va.OLLAMA_URL
+        va.OLLAMA_URL = url
+        try:
+            va.ask_llm("hi", engine="offline", max_tokens=150)
+        finally:
+            va.OLLAMA_URL = old
+            srv.shutdown()
+        self.assertEqual(FakeOllama.last_payload["options"]["num_predict"], 150)
+
+    def test_override_reaches_online_payload(self):
+        srv, url = serve(FakeSSE)
+        save = (va.ONLINE_API_URL, va.ONLINE_API_KEY)
+        va.ONLINE_API_URL, va.ONLINE_API_KEY = url, "k"
+        FakeSSE.body_mode = "sse"
+        try:
+            va.ask_llm("hi", engine="online", max_tokens=150)
+        finally:
+            va.ONLINE_API_URL, va.ONLINE_API_KEY = save
+            srv.shutdown()
+        self.assertEqual(FakeSSE.last_payload["max_tokens"], 150)
+
+
 class TestEndpointRouting(unittest.TestCase):
     """Every POST endpoint routes to the right controller action (mocked, so
     no real screenshots / audio / API calls happen)."""
