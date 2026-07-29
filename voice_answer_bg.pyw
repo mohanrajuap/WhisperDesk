@@ -537,6 +537,10 @@ SCREENSHOT_MONITOR = int(CFG.get("screenshot_monitor", 1))
 
 
 def _detect_monitor_count():
+    """Number of physical monitors, for the 'Screenshot -> Ask' picker. mss
+    lists monitors with index 0 = the combined virtual screen and 1..N = the
+    real displays, so the count is len(monitors) - 1. Returns 1 if mss is
+    missing or the query fails (so the feature still works on one screen)."""
     if _mss is None:
         return 1
     try:
@@ -610,12 +614,15 @@ class AudioRecorder:
     """Records Windows system audio via the default WASAPI loopback device."""
 
     def __init__(self):
+        """Create the PyAudio host and pick the loopback device up front (so
+        errors surface at startup). Recording state + the last clip's peak
+        loudness and duration are tracked for the capture display."""
         self._pa = pyaudio.PyAudio()
-        self._frames = []
+        self._frames = []            # captured PCM chunks for the current clip
         self._stream = None
         self._recording = False
-        self.last_peak = None
-        self.last_secs = 0
+        self.last_peak = None        # loudest sample of the last clip (0-32767)
+        self.last_secs = 0           # duration of the last clip, seconds
         self._device = self._get_loopback_device()
 
     def _get_loopback_device(self):
@@ -637,6 +644,7 @@ class AudioRecorder:
 
     @property
     def device_name(self):
+        """Human-readable name of the loopback device being captured."""
         return self._device["name"]
 
     def start(self, attempts=3):
@@ -695,6 +703,8 @@ class AudioRecorder:
         raise last_err if last_err else RuntimeError("audio open failed")
 
     def _callback(self, in_data, frame_count, time_info, status):
+        """PortAudio callback (audio thread): buffer each incoming PCM chunk
+        while recording. Returns paContinue to keep the stream running."""
         if self._recording:
             self._frames.append(in_data)
         return (in_data, pyaudio.paContinue)
@@ -735,6 +745,7 @@ class AudioRecorder:
         return path
 
     def close(self):
+        """Release the audio stream and the PyAudio host (called on shutdown)."""
         if self._stream is not None:
             self._stream.close()
         self._pa.terminate()
@@ -811,6 +822,8 @@ class Transcriber:
     both voice mode and live mode."""
 
     def __init__(self, model_size=WHISPER_MODEL_SIZE):
+        """Load the faster-whisper model once (slow) for reuse. CPU + int8 is
+        the fast/light choice on machines without a configured GPU."""
         self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
 
     def warmup(self):
@@ -1126,6 +1139,9 @@ class State:
     changed. History is persisted to disk so it survives restarts."""
 
     def __init__(self):
+        """Initialize the shared state to defaults from config, load persisted
+        history, and create the lock that guards every field. `version` is the
+        change counter both UIs poll on."""
         self._lock = threading.Lock()
         self.version = 0
         self.mode = "idle"        # idle | voice | text
@@ -1146,6 +1162,8 @@ class State:
     _HIST_FILE = os.path.join(BASE_DIR, "history.json")
 
     def _load_history(self):
+        """Load the persisted Q&A history from disk (capped to HISTORY_MAX),
+        tolerating a missing/corrupt file by returning an empty list."""
         try:
             if os.path.exists(self._HIST_FILE):
                 with open(self._HIST_FILE, "r", encoding="utf-8") as f:
@@ -1158,6 +1176,7 @@ class State:
         return []
 
     def _save_history(self):
+        """Write the history list to disk (best-effort; failures are logged)."""
         try:
             with open(self._HIST_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.history, f)
@@ -1165,6 +1184,8 @@ class State:
             log.exception("could not save history.json")
 
     def update(self, **kwargs):
+        """Atomically set one or more state fields and bump `version` so the
+        UIs notice the change on their next poll. The single mutation path."""
         with self._lock:
             for k, v in kwargs.items():
                 setattr(self, k, v)
@@ -1181,6 +1202,7 @@ class State:
             self._save_history()
 
     def clear_history(self):
+        """Empty the history (phone 'Clear' button) and persist the change."""
         with self._lock:
             self.history = []
             self.version += 1
@@ -1256,12 +1278,16 @@ class Controller:
     a manual action and a live utterance never run at the same time."""
 
     def __init__(self):
-        self.recorder = None
-        self.transcriber = None
-        self.ready = False
+        """Set up controller state and defaults. `recorder`/`transcriber` are
+        filled in later by load_models() once the slow audio + Whisper init
+        finishes; `ready` flips true then. `_lock` guards `busy` so only one
+        answer runs at a time. `context` is the follow-up chat thread."""
+        self.recorder = None       # AudioRecorder, set by load_models()
+        self.transcriber = None    # Transcriber, set by load_models()
+        self.ready = False         # true once models are loaded
         self._lock = threading.Lock()
         self.recording = False
-        self.busy = False
+        self.busy = False          # an answer is in flight (serialises actions)
         self.mode = "idle"
         self.role = DEFAULT_ROLE
         self.topic = DEFAULT_TOPIC
@@ -1447,7 +1473,8 @@ class Controller:
             self._stop_voice()
 
     def _start_voice(self):
-        # Open the loopback stream and mark recording (caller holds the lock).
+        """Open the loopback stream and enter voice-recording mode. Caller holds
+        `_lock`. On failure, drops back to idle with the error shown."""
         try:
             self.recorder.start()
         except Exception as e:  # noqa: BLE001
@@ -1462,6 +1489,9 @@ class Controller:
         log.info("voice recording started")
 
     def _stop_voice(self):
+        """Leave recording mode and hand off to a worker thread that transcribes
+        and answers the clip. Caller holds `_lock`; sets `busy` so nothing else
+        answers meanwhile."""
         self.recording = False
         self.busy = True
         self.mode = "idle"
@@ -1741,6 +1771,9 @@ class VadGate:
     _SR = None           # lazily-built int64 sample-rate tensor
 
     def __init__(self, model_path=VAD_MODEL_PATH, threshold=LIVE_VAD_THRESHOLD):
+        """Try to load the Silero ONNX session. On any failure (no numpy, no
+        onnxruntime, missing/bad model) leave `ok` False so callers fall back to
+        the loudness gate. Never raises."""
         self.ok = False
         self.threshold = threshold
         self._sess = None
@@ -1827,13 +1860,16 @@ class LiveEngine:
     """Continuously listens; on each silence gap, transcribes + auto-answers."""
 
     def __init__(self):
+        """Set up empty live-mode state. The audio stream, VAD gate, and worker
+        thread are created later in start(); the utterance buffer + silence/
+        duration counters are what _cb accumulates between flushes."""
         self._pa = None
         self._stream = None
         self.active = False
-        self._speech = []
-        self._silence_ms = 0.0
-        self._utt_ms = 0.0
-        self._have_speech = False
+        self._speech = []          # PCM chunks of the current utterance
+        self._silence_ms = 0.0     # trailing silence so far (ms)
+        self._utt_ms = 0.0         # length of the current utterance (ms)
+        self._have_speech = False  # has speech started in this utterance?
         self._channels = 2
         self._rate = 48000
         self._dev_name = ""
@@ -1875,6 +1911,8 @@ class LiveEngine:
         raise last_err if last_err else RuntimeError("live open failed")
 
     def _close_stream(self):
+        """Tear down the audio stream + PyAudio host. Runs on the worker thread
+        that owns them (their COM apartment); errors are ignored on teardown."""
         try:
             if self._stream:
                 self._stream.stop_stream()
@@ -2170,14 +2208,17 @@ class KeyControl:
     """Right-Ctrl hold = voice; Caps-Lock hold = text-capture mode."""
 
     def __init__(self):
+        """Track hold-key state for both keys: whether each is currently held,
+        the pending 'held long enough' timer, and (for text mode) the keystroke
+        hook, typed buffer, and consecutive-Enter counter."""
         self.kb = None
         self._voice_down = False
         self._voice_timer = None
         self._text_down = False
         self._text_timer = None
         self._text_hook = None
-        self._buffer = []
-        self._enter_count = 0
+        self._buffer = []          # typed characters in text mode
+        self._enter_count = 0      # consecutive Enters (ENTERS_TO_SEND -> send)
 
     def install(self):
         """Register the global hold-key hooks: press+release on the voice key
@@ -2197,6 +2238,8 @@ class KeyControl:
 
     # ---- voice hold ----
     def _voice_press(self, e):
+        """Voice key pressed: arm a timer so a *hold* (not a tap) starts
+        recording. Ignored if already held or not idle."""
         if self._voice_down or CONTROLLER.mode != "idle":
             return
         self._voice_down = True
@@ -2205,10 +2248,13 @@ class KeyControl:
         self._voice_timer.start()
 
     def _voice_fired(self):
+        """The voice key was held past HOLD_SECONDS -> begin recording."""
         if self._voice_down and CONTROLLER.mode == "idle":
             CONTROLLER.start_voice()
 
     def _voice_release(self, e):
+        """Voice key released: cancel the pending hold timer and, if we were
+        recording, stop and send the clip for an answer."""
         self._voice_down = False
         if self._voice_timer:
             self._voice_timer.cancel()
@@ -2217,6 +2263,7 @@ class KeyControl:
 
     # ---- text hold ----
     def _text_press(self, e):
+        """Text key pressed: arm a hold timer to enter keyboard-capture mode."""
         if self._text_down or CONTROLLER.mode != "idle":
             return
         self._text_down = True
@@ -2225,20 +2272,26 @@ class KeyControl:
         self._text_timer.start()
 
     def _text_fired(self):
+        """The text key was held past HOLD_SECONDS -> enter text-capture mode."""
         if self._text_down and CONTROLLER.mode == "idle" and not CONTROLLER.busy:
             self._enter_text_mode()
 
     def _text_release(self, e):
+        """Text key released: cancel the pending hold timer (mode, if entered,
+        stays until the user finishes typing)."""
         self._text_down = False
         if self._text_timer:
             self._text_timer.cancel()
 
     # Public entry points for the on-screen buttons.
     def start_text_mode(self):
+        """Enter text-capture mode from the PC 'Start Keyboard' button."""
         if CONTROLLER.ready and CONTROLLER.mode == "idle" and not CONTROLLER.busy:
             self._enter_text_mode()
 
     def stop_text_mode(self, send=True):
+        """Leave text mode from the button: send the typed question or (send=
+        False) cancel it."""
         if CONTROLLER.mode == "text":
             self._finish_text(send=send)
 
@@ -2306,6 +2359,8 @@ class KeyControl:
                          else "No text captured.")
 
     def cleanup(self):
+        """Remove the text-capture keystroke hook on shutdown/restart (so keys
+        aren't left suppressed if we were mid-typing)."""
         if self._text_hook is not None and self.kb is not None:
             try:
                 self.kb.unhook(self._text_hook)
@@ -2349,6 +2404,9 @@ class MouseControl:
                     ("dwExtraInfo", ctypes.c_void_p)]
 
     def __init__(self):
+        """Set up mouse-control state: the hook thread handle, the single-button
+        click state (double-click window) and long-press (screenshot) timers,
+        and the user32/kernel32 handles (None on non-Windows)."""
         self.enabled = False
         self._hook = None
         self._thread = None
@@ -2371,9 +2429,13 @@ class MouseControl:
             self._u32 = self._k32 = None
 
     def available(self):
+        """True only on Windows with user32 available (the hook is Win-only)."""
         return sys.platform == "win32" and self._u32 is not None
 
     def _btn(self, msg, mouse_data):
+        """Decode a Windows mouse message + mouseData into (button name,
+        is_down). For the X (side) buttons the high word of mouseData says
+        which one (x=x1, x2=x2). Returns (None, None) for non-button events."""
         info = self._MSG.get(msg)
         if not info:
             return None, None
@@ -2439,6 +2501,8 @@ class MouseControl:
             CONTROLLER.set_muted(False)
 
     def _mute_fire(self):
+        """Single-button mode: the double-click window elapsed with no second
+        click, so the first click was a real single click -> mute."""
         with self._click_lock:
             self._pending_timer = None
             self._last_press = 0.0
@@ -2483,6 +2547,9 @@ class MouseControl:
             CONTROLLER.set_muted(True)
 
     def _run(self):
+        """The hook thread: install the WH_MOUSE_LL hook, signal readiness, then
+        run a Windows message loop (required to keep a low-level hook alive)
+        until disable() posts WM_QUIT. Uninstalls the hook on the way out."""
         CMPFUNC = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int,
                                    wintypes.WPARAM, wintypes.LPARAM)
         self._cfunc = CMPFUNC(self._proc)
@@ -3060,8 +3127,8 @@ class Handler(BaseHTTPRequestHandler):
     heavier ones run in a daemon thread so the request returns immediately."""
 
     def log_message(self, *args):
-        # Silence the default per-request stderr logging.
-        pass
+        """Silence the default per-request stderr logging (pythonw has no
+        console; the app logs to its own file instead)."""
 
     def _send(self, code, body, ctype):
         """Write a full HTTP response (status, content-type, no-store, body)."""
@@ -3240,6 +3307,10 @@ class ControlWindow:
     Runs on the main thread (which is where Tk and WASAPI want to live)."""
 
     def __init__(self, phone_url):
+        """Build the whole PC window: brand header, the Role/Topic/Mode/Engine
+        (and Screen) dropdowns, the action buttons (record, keyboard, live,
+        screenshot, mute + mouse-mute, check, restart), the status line, and the
+        phone URL. Kicks off the _refresh polling loop at the end."""
         self.root = tk.Tk()
         self.root.title("Voice Answer")
         self.root.geometry("330x620")
@@ -3331,6 +3402,7 @@ class ControlWindow:
         self.root.after(200, self._refresh)
 
     def _btn(self, parent, text, cmd, bg, fg):
+        """Make a flat, dark-themed Tk button (the app's button style)."""
         return tk.Button(parent, text=text, command=cmd,
                          font=("Segoe UI", 10, "bold"),
                          bg=bg, fg=fg, activebackground=bg, activeforeground=fg,
@@ -3339,6 +3411,8 @@ class ControlWindow:
                          padx=8, pady=9)
 
     def _opt_row(self, label, var, names, cmd):
+        """Build one 'Label + dropdown' settings row and return its OptionMenu
+        (so the Topic menu can be rebuilt later when the role changes)."""
         row = tk.Frame(self.root, bg=UI_BG)
         row.pack(fill="x", padx=16, pady=2)
         tk.Label(row, text=label, width=6, anchor="w", fg=UI_MUTED, bg=UI_BG,
@@ -3363,27 +3437,34 @@ class ControlWindow:
                                               CONTROLLER.set_topic(v)))
 
     def enable(self):
+        """Called by load_models() once models are ready -> unlock the UI."""
         CONTROLLER.ready = True
 
     def _kb_clicked(self):
+        """'Start Keyboard' / 'Stop & Send' button: toggle text-capture mode."""
         if CONTROLLER.mode == "text":
             KEYS.stop_text_mode(send=True)
         else:
             KEYS.start_text_mode()
 
     def _shot_clicked(self):
+        """'Screenshot -> Ask' button: OCR the screen and answer (in a thread)."""
         if CONTROLLER.ready and not CONTROLLER.busy:
             threading.Thread(target=CONTROLLER.answer_screenshot,
                              daemon=True).start()
 
     def _mon_label(self, n):
+        """Monitor index -> dropdown label (0 = 'All screens', else 'Screen n')."""
         return "All screens" if n == 0 else f"Screen {n}"
 
     def _set_monitor_label(self, label):
+        """Screen dropdown -> set the capture monitor (parse label back to n)."""
         n = 0 if label.startswith("All") else int(label.split()[-1])
         CONTROLLER.set_screenshot_monitor(n)
 
     def _toggle_mouse(self):
+        """'Mouse mute' checkbox: enable/disable the mouse hook, then show a
+        dialog explaining the bound buttons (or why it couldn't turn on)."""
         want = self.mouse_var.get()
         ok = CONTROLLER.set_mouse_control(want)
         self.mouse_var.set(CONTROLLER.mouse_control)  # reflect real state
@@ -3412,9 +3493,12 @@ class ControlWindow:
                 "Voice Answer as administrator too.")
 
     def _check_clicked(self):
+        """'Check connections' button: probe Ollama/online in a thread and pop
+        the result in a dialog (also mirrored to the phone via STATE)."""
         self.status.config(text="checking connections...")
 
         def run():
+            """Worker: run the connection check and show the result."""
             res = check_connections()
             STATE.update(answer=res)  # also shows on the phone
             try:
@@ -3434,6 +3518,8 @@ class ControlWindow:
         self.status.config(text="restarting...")
 
         def do():
+            """Worker: cleanly stop live/keys/recorder, free the web port, then
+            relaunch a fresh process and exit this one."""
             try:
                 LIVE.stop()
             except Exception:  # noqa: BLE001
@@ -3557,6 +3643,7 @@ class ControlWindow:
         self.root.after(250, self._refresh)
 
     def run(self):
+        """Enter the Tk event loop on the main thread (blocks until closed)."""
         self.root.mainloop()
 
 
