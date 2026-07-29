@@ -1350,6 +1350,93 @@ class TestWarmup(unittest.TestCase):
         t.warmup()  # must not propagate
 
 
+class TestVadGate(unittest.TestCase):
+    """Silero VAD gate: loads via onnxruntime, scores speech, falls back."""
+
+    def test_config_flags_present(self):
+        self.assertIn("live_vad", va.DEFAULT_CONFIG)
+        self.assertIn("live_vad_threshold", va.DEFAULT_CONFIG)
+        self.assertIsInstance(va.LIVE_VAD, bool)
+
+    def test_disabled_gate_returns_none(self):
+        g = va.VadGate.__new__(va.VadGate)   # not loaded
+        g.ok = False
+        self.assertIsNone(g.speech_prob(b"\x00\x00", 1, 16000))
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_loads_and_scores_silence_low(self):
+        g = va.VadGate()
+        if not g.ok:
+            self.skipTest("silero_vad.onnx / onnxruntime not available")
+        sil = np.zeros(1024 * 2, dtype=np.int16).tobytes()  # 48k stereo frame
+        p = g.speech_prob(sil, 2, 48000)
+        self.assertIsNotNone(p)
+        self.assertLess(p, 0.5)              # silence must not read as speech
+        g.reset()                            # must not raise
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_prepends_64_sample_context(self):
+        # Regression: Silero v5 needs the 64-sample context prepended (input =
+        # 64 + 512 = 576). Without it the model returns ~0 for real speech too,
+        # silently breaking live capture. Guard the exact input width.
+        g = va.VadGate()
+        if not g.ok:
+            self.skipTest("silero_vad.onnx / onnxruntime not available")
+        seen = {}
+        real = g._sess.run
+
+        def spy(outs, feed):
+            seen["w"] = feed["input"].shape[-1]
+            return real(outs, feed)
+        g._sess.run = spy
+        g.speech_prob(np.zeros(512, dtype=np.int16).tobytes(), 1, 16000)
+        self.assertEqual(seen.get("w"), va.VadGate.CHUNK + va.VadGate.CONTEXT)
+
+
+class TestLiveVadDecision(unittest.TestCase):
+    """_cb gates speech on the VAD probability when present, and falls back to
+    the loudness threshold when the gate returns None."""
+
+    def tearDown(self):
+        va.CONTROLLER.set_muted(False)
+
+    def _engine(self, prob):
+        le = va.LiveEngine()
+        le.active = True
+        le._channels = 1
+        le._rate = 16000
+
+        class FakeVad:
+            def speech_prob(self, *a):
+                return prob
+
+            def reset(self):
+                pass
+        le._vad = FakeVad()
+        va.CONTROLLER.set_muted(False)
+        return le
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_vad_high_prob_marks_speech(self):
+        le = self._engine(prob=0.9)
+        le._cb(b"\x00\x00" * 320, 320, None, None)   # quiet, but VAD says speech
+        self.assertTrue(le._have_speech)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_vad_low_prob_is_silence(self):
+        le = self._engine(prob=0.1)
+        loud = (np.ones(320, dtype=np.int16) * 30000).tobytes()
+        le._cb(loud, 320, None, None)                # loud, but VAD says no
+        self.assertFalse(le._have_speech)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_fallback_to_loudness_when_vad_none(self):
+        le = self._engine(prob=None)                 # VAD unavailable
+        loud = (np.ones(320, dtype=np.int16) * 30000).tobytes()
+        le._cb(loud, 320, None, None)
+        self.assertTrue(le._have_speech)             # loudness gate takes over
+
+
 class TestConfigConsistency(unittest.TestCase):
     """Guard against config drift that would break topic/role/vocab wiring."""
 

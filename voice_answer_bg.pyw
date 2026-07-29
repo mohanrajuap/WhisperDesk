@@ -301,6 +301,10 @@ DEFAULT_CONFIG = {
     #                            faster response + less merging of rapid Qs)
     "live_min_ms": 500,        # ignore utterances shorter than this
     "live_max_ms": 7000,       # force-answer after this much continuous audio
+    "live_vad": True,          # use Silero VAD (neural) to find utterance
+    #                            boundaries instead of a raw loudness threshold;
+    #                            auto-falls back to loudness if unavailable
+    "live_vad_threshold": 0.5,  # speech probability (0..1) to count as speech
     # Speed / accuracy tuning.
     "ollama_keep_alive": "30m",   # keep the model in RAM this long after use
     "max_answer_tokens": 400,     # hard cap on answer length (0 = unlimited)
@@ -502,6 +506,13 @@ LIVE_THRESHOLD = int(CFG.get("live_threshold", 500))
 LIVE_SILENCE_MS = int(CFG.get("live_silence_ms", 1000))
 LIVE_MIN_MS = int(CFG.get("live_min_ms", 500))
 LIVE_MAX_MS = int(CFG.get("live_max_ms", 7000))
+# Silero VAD: use a neural voice-activity detector (instead of a raw loudness
+# threshold) to decide where an utterance starts/ends in live mode - more
+# precise boundaries, fewer merged questions, and non-speech noise ignored.
+# Falls back to the loudness gate if the model/onnxruntime isn't available.
+LIVE_VAD = bool(CFG.get("live_vad", True))
+LIVE_VAD_THRESHOLD = float(CFG.get("live_vad_threshold", 0.5))
+VAD_MODEL_PATH = os.path.join(BASE_DIR, "silero_vad.onnx")
 
 OLLAMA_KEEP_ALIVE = str(CFG.get("ollama_keep_alive", "30m"))
 MAX_ANSWER_TOKENS = int(CFG.get("max_answer_tokens", 0) or 0)
@@ -1711,6 +1722,105 @@ class Controller:
 CONTROLLER = Controller()
 
 
+# ------------------------------- voice activity ---------------------------- #
+
+class VadGate:
+    """Silero VAD (ONNX, no torch) used to decide 'is this frame speech?' in
+    live mode, replacing the crude loudness threshold. It resamples incoming
+    audio to 16 kHz mono, feeds Silero its required 512-sample chunks, threads
+    the model's recurrent state across calls, and returns a speech probability.
+
+    Robust by design: if onnxruntime or the model file is missing/broken it
+    stays disabled (ok=False) and the caller falls back to the loudness gate,
+    so live mode never breaks because of VAD."""
+
+    CHUNK = 512          # new samples per step at 16 kHz (Silero VAD v5)
+    CONTEXT = 64         # samples of the previous chunk prepended each step -
+    #                      Silero v5 REQUIRES this (input is 64+512=576); without
+    #                      it the model returns ~0 for everything, incl. speech.
+    _SR = None           # lazily-built int64 sample-rate tensor
+
+    def __init__(self, model_path=VAD_MODEL_PATH, threshold=LIVE_VAD_THRESHOLD):
+        self.ok = False
+        self.threshold = threshold
+        self._sess = None
+        self._state = None
+        self._buf = np.zeros(0, dtype=np.float32) if np is not None else None
+        self._last_prob = 0.0
+        if np is None:
+            return
+        try:
+            import onnxruntime as ort
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 1     # tiny model; keep it off the pool
+            so.inter_op_num_threads = 1
+            self._sess = ort.InferenceSession(
+                model_path, sess_options=so,
+                providers=["CPUExecutionProvider"])
+            VadGate._SR = np.array(16000, dtype=np.int64)
+            self.reset()
+            self.ok = True
+            log.info("Silero VAD loaded (%s)", os.path.basename(model_path))
+        except Exception:  # noqa: BLE001 - any failure -> loudness fallback
+            log.exception("Silero VAD unavailable; using loudness gate")
+
+    def reset(self):
+        """Clear the recurrent state + resample buffer (call between
+        utterances so each one is judged fresh)."""
+        if not (np is not None and self._sess is not None) and not self.ok:
+            # allow reset() before ok is set during __init__
+            pass
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._buf = np.zeros(0, dtype=np.float32)
+        self._context = np.zeros(self.CONTEXT, dtype=np.float32)
+        self._last_prob = 0.0
+
+    def _to_mono16k(self, pcm_bytes, channels, rate):
+        """Device-format int16 PCM -> 16 kHz mono float32 in [-1, 1]."""
+        a = np.frombuffer(pcm_bytes, dtype=np.int16)
+        if a.size == 0:
+            return np.zeros(0, dtype=np.float32)
+        if channels > 1:
+            a = a.reshape(-1, channels).mean(axis=1)
+        a = a.astype(np.float32) / 32768.0
+        if rate != 16000 and a.size:
+            n = int(round(a.size * 16000 / rate))
+            if n <= 0:
+                return np.zeros(0, dtype=np.float32)
+            a = np.interp(np.linspace(0, a.size - 1, n),
+                          np.arange(a.size), a).astype(np.float32)
+        return a
+
+    def speech_prob(self, pcm_bytes, channels, rate):
+        """Speech probability (0..1) for this frame, or None if VAD is off.
+        Buffers across calls so short frames still get judged on 512-chunks;
+        between chunks it carries the last probability (stable, no flapping)."""
+        if not self.ok:
+            return None
+        try:
+            self._buf = np.concatenate(
+                [self._buf, self._to_mono16k(pcm_bytes, channels, rate)])
+            ran = False
+            best = 0.0
+            while self._buf.size >= self.CHUNK:
+                chunk = self._buf[:self.CHUNK]
+                self._buf = self._buf[self.CHUNK:]
+                # Prepend the 64-sample context from the previous step, as
+                # Silero v5 requires (input = 64 context + 512 new = 576).
+                inp = np.concatenate([self._context, chunk]).reshape(1, -1)
+                self._context = chunk[-self.CONTEXT:]
+                out, self._state = self._sess.run(
+                    None, {"input": inp, "state": self._state,
+                           "sr": self._SR})
+                best = max(best, float(out[0][0]))
+                ran = True
+            if ran:
+                self._last_prob = best
+            return self._last_prob
+        except Exception:  # noqa: BLE001 - never let VAD crash the audio thread
+            return None
+
+
 # ------------------------- live (continuous) mode -------------------------- #
 
 class LiveEngine:
@@ -1731,6 +1841,7 @@ class LiveEngine:
         self._q = queue.Queue()
         self._open_done = None    # set when the worker finishes the open
         self._open_result = None  # True on success, else the exception
+        self._vad = None          # Silero VAD gate (lazily built on start)
 
     def _open(self, attempts=3):
         """(Re)open the loopback stream on the current default output.
@@ -1793,6 +1904,12 @@ class LiveEngine:
         self._utt_ms = 0.0
         self._have_speech = False
         self._last_dev_check = time.time()
+        # Build the Silero VAD gate once (kept for the process). If it can't
+        # load, _vad.ok stays False and _cb falls back to the loudness gate.
+        if LIVE_VAD and self._vad is None:
+            self._vad = VadGate()
+        if self._vad is not None:
+            self._vad.reset()
         self._open_result = None
         self._open_done = threading.Event()
         self.active = True
@@ -1825,6 +1942,8 @@ class LiveEngine:
         self._silence_ms = 0.0
         self._utt_ms = 0.0
         self._have_speech = False
+        if self._vad is not None:
+            self._vad.reset()   # next utterance judged from a clean state
         if dur_ms >= LIVE_MIN_MS and utter:
             if self._q.qsize() >= 1:
                 try:
@@ -1859,7 +1978,14 @@ class LiveEngine:
         peak = int(np.abs(arr).max()) if arr.size else 0
         frame_ms = (arr.size / max(self._channels, 1)) / \
             max(self._rate, 1) * 1000
-        if peak >= LIVE_THRESHOLD:
+        # Decide speech vs silence with Silero VAD when available; otherwise
+        # fall back to the raw loudness threshold. VAD gives cleaner boundaries
+        # (no merged questions) and ignores non-speech noise.
+        prob = (self._vad.speech_prob(in_data, self._channels, self._rate)
+                if self._vad is not None else None)
+        is_speech = (prob >= LIVE_VAD_THRESHOLD if prob is not None
+                     else peak >= LIVE_THRESHOLD)
+        if is_speech:
             self._speech.append(in_data)
             self._silence_ms = 0.0
             self._have_speech = True
