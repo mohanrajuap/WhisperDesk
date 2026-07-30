@@ -1124,6 +1124,24 @@ class TestOnlineProviders(unittest.TestCase):
         self.assertIn('id="provider"', va.PHONE_HTML)
         self.assertIn("setProvider", va.PHONE_HTML)
 
+    def test_per_provider_temperature_applied(self):
+        # A provider with "temperature" set must send exactly that value (some
+        # models, e.g. Kimi k3, only accept a fixed temperature).
+        srv, url = serve(FakeSSE)
+        FakeSSE.body_mode = "sse"
+        saveP = dict(va.ONLINE_PROVIDERS)
+        start = va.ONLINE_PROVIDER
+        va.ONLINE_PROVIDERS["_T"] = {"api_url": url, "api_key": "k",
+                                     "model": "m", "temperature": 1}
+        try:
+            va.apply_provider("_T")
+            va.ask_llm("hi", engine="online")
+            self.assertEqual(FakeSSE.last_payload["temperature"], 1)
+        finally:
+            va.apply_provider(start)
+            va.ONLINE_PROVIDERS.clear(); va.ONLINE_PROVIDERS.update(saveP)
+            srv.shutdown()
+
 
 class TestEndpointRouting(unittest.TestCase):
     """Every POST endpoint routes to the right controller action (mocked, so

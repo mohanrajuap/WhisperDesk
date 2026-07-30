@@ -305,7 +305,8 @@ DEFAULT_CONFIG = {
         "Kimi": {
             "api_url": "https://api.moonshot.ai/v1/chat/completions",
             "api_key": "",
-            "model": "kimi-k2-0711-preview",
+            "model": "kimi-k3",
+            "temperature": 1,   # Kimi k3 only accepts temperature 1
         },
     },
     # Legacy single-provider keys (still honored if online_providers is empty,
@@ -534,15 +535,19 @@ ONLINE_PROVIDER = CFG.get("online_provider") or PROVIDER_NAMES[0]
 if ONLINE_PROVIDER not in ONLINE_PROVIDERS:
     ONLINE_PROVIDER = PROVIDER_NAMES[0]
 
-# The active provider's url/key/model. Env vars still override if set.
+# The active provider's url/key/model/temperature. Env vars still override.
 ONLINE_API_URL = ONLINE_API_KEY = ONLINE_MODEL = ""
+ONLINE_TEMPERATURE = None   # None -> use the global LLM_TEMPERATURE
 
 
 def apply_provider(name):
     """Point the online client at provider `name` by reassigning the active
-    url/key/model globals. Env vars (VA_ONLINE_*) still take precedence. Returns
-    the resolved name (unchanged if `name` is unknown)."""
+    url/key/model (+ optional per-provider temperature) globals. Env vars
+    (VA_ONLINE_*) still take precedence. Some models require a fixed
+    temperature (e.g. Kimi k3 only allows 1) - set it per provider. Returns the
+    resolved name (unchanged if `name` is unknown)."""
     global ONLINE_PROVIDER, ONLINE_API_URL, ONLINE_API_KEY, ONLINE_MODEL
+    global ONLINE_TEMPERATURE
     if name not in ONLINE_PROVIDERS:
         name = ONLINE_PROVIDER
     p = ONLINE_PROVIDERS.get(name, {})
@@ -550,6 +555,10 @@ def apply_provider(name):
     ONLINE_API_URL = os.environ.get("VA_ONLINE_URL", p.get("api_url", ""))
     ONLINE_API_KEY = os.environ.get("VA_ONLINE_KEY", p.get("api_key", ""))
     ONLINE_MODEL = os.environ.get("VA_ONLINE_MODEL", p.get("model", ""))
+    # A per-provider "temperature" (number) overrides the global default; omit
+    # it to use LLM_TEMPERATURE.
+    t = p.get("temperature")
+    ONLINE_TEMPERATURE = float(t) if isinstance(t, (int, float)) else None
     return name
 
 
@@ -1045,8 +1054,11 @@ def _ask_online(messages, on_delta=None, usage=None, cap=None):
                 "(\"online_api_key\") and restart.")
     headers = {"Authorization": f"Bearer {ONLINE_API_KEY}",
                "Content-Type": "application/json"}
+    # Per-provider temperature override (some models require a fixed value,
+    # e.g. Kimi k3 only accepts 1); otherwise the global default.
+    temp = LLM_TEMPERATURE if ONLINE_TEMPERATURE is None else ONLINE_TEMPERATURE
     payload = {"model": ONLINE_MODEL, "stream": True, "messages": messages,
-               "temperature": LLM_TEMPERATURE,
+               "temperature": temp,
                "stream_options": {"include_usage": True}}
     if cap > 0:
         payload["max_tokens"] = cap
