@@ -179,18 +179,19 @@ DEFAULT_CONFIG = {
                            "Provide script code where relevant.",
         "Programming": "This is a programming/coding question. Treat ambiguous "
                        "questions as programming questions.",
-        "Python": "This is a Python programming question. Answer with idiomatic "
-                  "Python 3 code.",
-        "Java": "This is a Java programming question. Answer with modern Java "
-                "code.",
-        "JavaScript": "This is a JavaScript question. Answer with modern "
-                      "ES2020+ code; note Node vs browser when it matters.",
-        "TypeScript": "This is a TypeScript question. Answer with typed, "
-                      "modern TypeScript.",
+        "Python": "This is a Python programming question. Answer with clear, "
+                  "correct Python 3 - a straightforward solution first.",
+        "Java": "This is a Java programming question. Answer with clear, "
+                "correct Java - a straightforward solution first.",
+        "JavaScript": "This is a JavaScript question. Answer with clear, "
+                      "correct JavaScript; note Node vs browser when it "
+                      "matters.",
+        "TypeScript": "This is a TypeScript question. Answer with clear, "
+                      "correctly-typed TypeScript.",
         "C": "This is a C programming question. Answer with standard C code.",
-        "C++": "This is a C++ programming question. Answer with modern C++ "
-               "(C++17 or later).",
-        "C#": "This is a C# / .NET question. Answer with modern C# code.",
+        "C++": "This is a C++ programming question. Answer with clear, correct "
+               "C++ (C++17 or later).",
+        "C#": "This is a C# / .NET question. Answer with clear, correct C#.",
         "Go": "This is a Go (golang) question. Answer with idiomatic Go.",
         "Rust": "This is a Rust question. Answer with safe, idiomatic Rust.",
         "Ruby": "This is a Ruby question. Answer with idiomatic Ruby.",
@@ -473,6 +474,12 @@ SYSTEM_PROMPT = (
     "preamble, and never restate the question. Write explanations in plain "
     "prose (no markdown headings or ** bold **). When you show a command, "
     "code, or SQL, put it in a fenced ```code block``` on its own lines. "
+    "When writing code, lead with a clear, fundamental solution that shows the "
+    "underlying logic - a simple loop or direct approach - rather than clever "
+    "one-liners or unnecessary library/framework machinery. If a more concise "
+    "idiomatic shortcut exists (e.g. a stream/LINQ/comprehension one-liner), "
+    "you may mention it in a single line after, but do not lead with it unless "
+    "the user asks. "
     "Be accurate: if you are unsure, or the answer depends "
     "on specifics you were not given, say so briefly instead of inventing "
     "facts. If a 'Topic context' line is present, answer strictly within "
