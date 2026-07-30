@@ -305,8 +305,10 @@ DEFAULT_CONFIG = {
         "Kimi": {
             "api_url": "https://api.moonshot.ai/v1/chat/completions",
             "api_key": "",
-            "model": "kimi-k3",
-            "temperature": 1,   # Kimi k3 only accepts temperature 1
+            # k2.7-code-highspeed reasons ~4x less than k3 -> much faster
+            # first token. All Moonshot models here require temperature 1.
+            "model": "kimi-k2.7-code-highspeed",
+            "temperature": 1,
         },
     },
     # Legacy single-provider keys (still honored if online_providers is empty,
