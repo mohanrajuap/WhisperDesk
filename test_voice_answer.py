@@ -1085,6 +1085,46 @@ class TestAnswerModeTokens(unittest.TestCase):
         self.assertEqual(FakeSSE.last_payload["max_tokens"], 150)
 
 
+class TestOnlineProviders(unittest.TestCase):
+    """Multi-provider config: switching provider repoints the online client."""
+
+    def test_config_has_providers(self):
+        self.assertIn("online_providers", va.DEFAULT_CONFIG)
+        self.assertIn("online_provider", va.DEFAULT_CONFIG)
+
+    def test_providers_loaded(self):
+        self.assertIsInstance(va.PROVIDER_NAMES, list)
+        self.assertIn("DeepSeek", va.ONLINE_PROVIDERS)
+        self.assertIn("Kimi", va.ONLINE_PROVIDERS)
+        # each provider carries url + model
+        for p in va.ONLINE_PROVIDERS.values():
+            self.assertIn("api_url", p)
+            self.assertIn("model", p)
+
+    def test_switch_provider_repoints_client(self):
+        start = va.ONLINE_PROVIDER
+        try:
+            va.CONTROLLER.set_provider("Kimi")
+            self.assertEqual(va.ONLINE_PROVIDER, "Kimi")
+            self.assertEqual(va.ONLINE_API_URL,
+                             va.ONLINE_PROVIDERS["Kimi"]["api_url"])
+            self.assertEqual(va.ONLINE_MODEL,
+                             va.ONLINE_PROVIDERS["Kimi"]["model"])
+            self.assertEqual(va.STATE.snapshot()["provider"], "Kimi")
+        finally:
+            va.CONTROLLER.set_provider(start)   # restore
+        self.assertEqual(va.ONLINE_PROVIDER, start)
+
+    def test_unknown_provider_ignored(self):
+        start = va.ONLINE_PROVIDER
+        va.CONTROLLER.set_provider("Nope")      # not in the set
+        self.assertEqual(va.ONLINE_PROVIDER, start)
+
+    def test_provider_ui_present(self):
+        self.assertIn('id="provider"', va.PHONE_HTML)
+        self.assertIn("setProvider", va.PHONE_HTML)
+
+
 class TestEndpointRouting(unittest.TestCase):
     """Every POST endpoint routes to the right controller action (mocked, so
     no real screenshots / audio / API calls happen)."""
@@ -1115,6 +1155,12 @@ class TestEndpointRouting(unittest.TestCase):
         with mock.patch.object(va.CONTROLLER, "set_engine") as f:
             self.assertTrue(self._post("/engine?name=offline").json()["ok"])
         f.assert_called_once_with("offline")
+
+    def test_provider(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "set_provider") as f:
+            self.assertTrue(self._post("/provider?name=Kimi").json()["ok"])
+        f.assert_called_once_with("Kimi")
 
     def test_monitor(self):
         import unittest.mock as mock
@@ -1265,9 +1311,9 @@ class TestSnapshotContract(unittest.TestCase):
         s = va.STATE.snapshot()
         for key in ("version", "mode", "status", "role", "roles", "topic",
                     "topics", "answer_mode", "answer_modes", "engine",
-                    "engines", "capture", "transcript", "answer", "elapsed",
-                    "history", "muted", "mouse_control", "screenshot_monitor",
-                    "monitors"):
+                    "engines", "provider", "providers", "capture",
+                    "transcript", "answer", "elapsed", "history", "muted",
+                    "mouse_control", "screenshot_monitor", "monitors"):
             self.assertIn(key, s, key)
 
     def test_types_sane(self):

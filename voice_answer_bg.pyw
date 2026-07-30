@@ -289,12 +289,30 @@ DEFAULT_CONFIG = {
         "Normal Interview": 1500,
         "Study": 2500,
     },
-    # Engine: "offline" uses local Ollama, "online" uses a cloud API (Grok/xAI
-    # or any OpenAI-compatible endpoint).
+    # Engine: "offline" uses local Ollama, "online" uses a cloud API.
     "engine": "offline",
-    "online_api_url": "https://api.x.ai/v1/chat/completions",
+    # Multiple online providers can be configured; `online_provider` picks the
+    # active one and you can switch it live from the Provider dropdown. Each
+    # entry is any OpenAI-compatible chat endpoint (DeepSeek, Kimi/Moonshot,
+    # Grok, OpenAI, ...) with its own url, key, and model.
+    "online_provider": "DeepSeek",
+    "online_providers": {
+        "DeepSeek": {
+            "api_url": "https://api.deepseek.com/v1/chat/completions",
+            "api_key": "",
+            "model": "deepseek-v4-flash",
+        },
+        "Kimi": {
+            "api_url": "https://api.moonshot.ai/v1/chat/completions",
+            "api_key": "",
+            "model": "kimi-k2-0711-preview",
+        },
+    },
+    # Legacy single-provider keys (still honored if online_providers is empty,
+    # and overridable by the VA_ONLINE_* env vars).
+    "online_api_url": "https://api.deepseek.com/v1/chat/completions",
     "online_api_key": "",
-    "online_model": "grok-4.5",
+    "online_model": "deepseek-v4-flash",
     # Live mode: continuously listen and auto-answer each spoken utterance.
     "live_threshold": 500,     # loudness above this counts as speech
     "live_silence_ms": 800,    # this much silence ends an utterance (lower =
@@ -498,9 +516,44 @@ ENGINE_NAMES = ["offline", "online"]
 DEFAULT_ENGINE = CFG.get("engine", "offline")
 if DEFAULT_ENGINE not in ENGINE_NAMES:
     DEFAULT_ENGINE = "offline"
-ONLINE_API_URL = os.environ.get("VA_ONLINE_URL", CFG.get("online_api_url", ""))
-ONLINE_API_KEY = os.environ.get("VA_ONLINE_KEY", CFG.get("online_api_key", ""))
-ONLINE_MODEL = os.environ.get("VA_ONLINE_MODEL", CFG.get("online_model", ""))
+
+# --- Online providers (multi-model) ---------------------------------------- #
+# A named set of OpenAI-compatible endpoints (DeepSeek, Kimi/Moonshot, ...).
+# The active provider's url/key/model live in the ONLINE_API_* globals below,
+# which the online client reads; switching provider just reassigns them.
+ONLINE_PROVIDERS = dict(CFG.get("online_providers") or {})
+if not ONLINE_PROVIDERS:
+    # Back-compat: build a single provider from the legacy flat keys.
+    ONLINE_PROVIDERS = {"Online": {
+        "api_url": CFG.get("online_api_url", ""),
+        "api_key": CFG.get("online_api_key", ""),
+        "model": CFG.get("online_model", ""),
+    }}
+PROVIDER_NAMES = list(ONLINE_PROVIDERS.keys())
+ONLINE_PROVIDER = CFG.get("online_provider") or PROVIDER_NAMES[0]
+if ONLINE_PROVIDER not in ONLINE_PROVIDERS:
+    ONLINE_PROVIDER = PROVIDER_NAMES[0]
+
+# The active provider's url/key/model. Env vars still override if set.
+ONLINE_API_URL = ONLINE_API_KEY = ONLINE_MODEL = ""
+
+
+def apply_provider(name):
+    """Point the online client at provider `name` by reassigning the active
+    url/key/model globals. Env vars (VA_ONLINE_*) still take precedence. Returns
+    the resolved name (unchanged if `name` is unknown)."""
+    global ONLINE_PROVIDER, ONLINE_API_URL, ONLINE_API_KEY, ONLINE_MODEL
+    if name not in ONLINE_PROVIDERS:
+        name = ONLINE_PROVIDER
+    p = ONLINE_PROVIDERS.get(name, {})
+    ONLINE_PROVIDER = name
+    ONLINE_API_URL = os.environ.get("VA_ONLINE_URL", p.get("api_url", ""))
+    ONLINE_API_KEY = os.environ.get("VA_ONLINE_KEY", p.get("api_key", ""))
+    ONLINE_MODEL = os.environ.get("VA_ONLINE_MODEL", p.get("model", ""))
+    return name
+
+
+apply_provider(ONLINE_PROVIDER)   # set the initial active provider
 
 LIVE_THRESHOLD = int(CFG.get("live_threshold", 500))
 LIVE_SILENCE_MS = int(CFG.get("live_silence_ms", 1000))
@@ -1150,6 +1203,7 @@ class State:
         self.topic = DEFAULT_TOPIC
         self.answer_mode = DEFAULT_ANSWER_MODE
         self.engine = DEFAULT_ENGINE
+        self.provider = ONLINE_PROVIDER   # active online provider (DeepSeek/Kimi)
         self.capture = ""
         self.transcript = ""
         self.answer = ""
@@ -1219,7 +1273,8 @@ class State:
                 "topics": ROLES.get(self.role, TOPIC_NAMES),
                 "answer_mode": self.answer_mode,
                 "answer_modes": ANSWER_MODE_NAMES, "engine": self.engine,
-                "engines": ENGINE_NAMES, "capture": self.capture,
+                "engines": ENGINE_NAMES, "provider": self.provider,
+                "providers": PROVIDER_NAMES, "capture": self.capture,
                 "transcript": self.transcript, "answer": self.answer,
                 "elapsed": self.elapsed,
                 "history": [dict(h) for h in self.history],
@@ -1293,6 +1348,7 @@ class Controller:
         self.topic = DEFAULT_TOPIC
         self.answer_mode = DEFAULT_ANSWER_MODE
         self.engine = DEFAULT_ENGINE
+        self.provider = ONLINE_PROVIDER   # active online provider
         self.context = []  # last (question, answer) pairs for follow-ups
         self.muted = False
         self.mouse_control = MOUSE_CONTROL_DEFAULT
@@ -1309,6 +1365,16 @@ class Controller:
             log.info("engine set: %s", name)
             if name == "offline":
                 threading.Thread(target=warm_up_llm, daemon=True).start()
+
+    def set_provider(self, name):
+        """Switch the active online provider (e.g. DeepSeek <-> Kimi). Reassigns
+        the online client's url/key/model via apply_provider(). No effect on the
+        offline engine."""
+        if name in ONLINE_PROVIDERS:
+            self.provider = apply_provider(name)
+            STATE.update(provider=self.provider)
+            log.info("online provider set: %s (model=%s)",
+                     self.provider, ONLINE_MODEL)
 
     def set_muted(self, value):
         """Mute/unmute audio going to the model. Muting also stops any live
@@ -2806,6 +2872,8 @@ PHONE_HTML = """<!doctype html>
       <div class="row">
         <select id="amode" onchange="setMode()"></select>
         <select id="engine" onchange="setEngine()"></select>
+        <select id="provider" onchange="setProvider()"
+                title="Online API provider"></select>
       </div>
       <div class="row">
         <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
@@ -2954,6 +3022,27 @@ async function setEngine(){
   try{ await fetch('/engine?name=' + encodeURIComponent(sel.value),
                    {method:'POST'}); }catch(e){}
 }
+let providersBuilt = false;
+function syncProvider(s){
+  const sel = document.getElementById('provider');
+  const list = s.providers || [];
+  if (!providersBuilt && list.length){
+    sel.innerHTML = '';
+    list.forEach(t => {
+      const o = document.createElement('option');
+      o.value = t; o.textContent = t; sel.appendChild(o);
+    });
+    // Only worth showing when there's more than one provider to pick.
+    sel.style.display = list.length > 1 ? '' : 'none';
+    providersBuilt = true;
+  }
+  if (document.activeElement !== sel && s.provider) sel.value = s.provider;
+}
+async function setProvider(){
+  const sel = document.getElementById('provider');
+  try{ await fetch('/provider?name=' + encodeURIComponent(sel.value),
+                   {method:'POST'}); }catch(e){}
+}
 async function toggleLive(){
   try{ await fetch('/live', {method:'POST'}); }catch(e){}
   poll();
@@ -3100,6 +3189,7 @@ async function poll(){
     syncMonitors(s);
     syncModes(s);
     syncEngine(s);
+    syncProvider(s);
     if (s.version !== last){
       last = s.version;
       document.getElementById('capture').textContent = s.capture || 'Nothing yet.';
@@ -3191,6 +3281,10 @@ class Handler(BaseHTTPRequestHandler):
             CONTROLLER.set_engine(name)
             self._send(200, json.dumps({"ok": True,
                        "engine": CONTROLLER.engine}), "application/json")
+        elif self.path.startswith("/provider"):
+            CONTROLLER.set_provider(name)
+            self._send(200, json.dumps({"ok": True,
+                       "provider": CONTROLLER.provider}), "application/json")
         elif self.path.startswith("/live"):
             CONTROLLER.toggle_live()
             self._send(200, json.dumps({"ok": True, "mode": CONTROLLER.mode}),
@@ -3340,6 +3434,12 @@ class ControlWindow:
                       CONTROLLER.set_answer_mode)
         self._opt_row("Engine", self.engine_var, ENGINE_NAMES,
                       CONTROLLER.set_engine)
+        # Provider row only when more than one online provider is configured.
+        self.provider_var = None
+        if len(PROVIDER_NAMES) > 1:
+            self.provider_var = tk.StringVar(value=CONTROLLER.provider)
+            self._opt_row("Model", self.provider_var, PROVIDER_NAMES,
+                          CONTROLLER.set_provider)
         self.monitor_var = None
         if MONITOR_COUNT > 1:      # only with 2+ screens
             self.monitor_var = tk.StringVar(
@@ -3582,6 +3682,9 @@ class ControlWindow:
             self.amode_var.set(snap["answer_mode"])
         if self.engine_var.get() != snap["engine"]:
             self.engine_var.set(snap["engine"])
+        if self.provider_var is not None and \
+                self.provider_var.get() != snap.get("provider"):
+            self.provider_var.set(snap.get("provider"))
         if self.monitor_var is not None:
             want = self._mon_label(snap.get("screenshot_monitor", 1))
             if self.monitor_var.get() != want:
