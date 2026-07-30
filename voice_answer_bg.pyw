@@ -285,10 +285,15 @@ DEFAULT_CONFIG = {
     # model's hidden "thinking", so caps must be high enough to leave room for
     # an answer after it thinks - otherwise you get an empty reply. Answer
     # *brevity* is enforced by the mode's prompt, not by a tiny cap.
+    # These are safety CEILINGS, not the target length. On reasoning models the
+    # budget covers the hidden "thinking" too, which for code tasks can run to
+    # 1000+ tokens on its own - so a low cap truncates before any answer is
+    # written. Keep them generous; the model stops early when done (brevity
+    # comes from the mode's prompt, not the cap).
     "answer_mode_tokens": {
-        "Crisp Interview": 1200,
-        "Normal Interview": 1500,
-        "Study": 2500,
+        "Crisp Interview": 3000,
+        "Normal Interview": 3500,
+        "Study": 6000,
     },
     # Engine: "offline" uses local Ollama, "online" uses a cloud API.
     "engine": "offline",
