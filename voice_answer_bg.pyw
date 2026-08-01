@@ -412,6 +412,8 @@ DEFAULT_CONFIG = {
                      "Node.js, React, Angular, Vue, C, C++, C#, .NET, Go, "
                      "golang, Rust, Ruby, Rails, PHP, Laravel, Swift, Kotlin, "
                      "Docker, Kubernetes, Git, GitHub, API, REST, JSON, YAML, "
+                     "XML, XSD, XSLT, pom.xml, web.xml, settings.xml, "
+                     "config file, .properties, .yaml, .json, .xml, "
                      "async, await, lambda, pointer, closure, recursion, "
                      "polymorphism, inheritance, interface, dependency "
                      "injection, garbage collection, big O, hash map, "
