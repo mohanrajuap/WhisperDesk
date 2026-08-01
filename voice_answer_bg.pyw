@@ -363,6 +363,10 @@ DEFAULT_CONFIG = {
     #                            faster response + less merging of rapid Qs)
     "live_min_ms": 500,        # ignore utterances shorter than this
     "live_max_ms": 7000,       # force-answer after this much continuous audio
+    "live_mute_to_send": False,  # True = mute button ends the question (unmute
+    #                              to listen, mute to send); no auto silence/max
+    #                              flush. False = continuous auto-answer.
+    "live_mute_max_ms": 120000,  # safety cap when mute_to_send and you never mute
     "live_vad": True,          # use Silero VAD (neural) to find utterance
     #                            boundaries instead of a raw loudness threshold;
     #                            auto-falls back to loudness if unavailable
@@ -627,6 +631,12 @@ LIVE_THRESHOLD = int(CFG.get("live_threshold", 500))
 LIVE_SILENCE_MS = int(CFG.get("live_silence_ms", 1000))
 LIVE_MIN_MS = int(CFG.get("live_min_ms", 500))
 LIVE_MAX_MS = int(CFG.get("live_max_ms", 7000))
+# Mute-to-send: when True, live mode does NOT auto-answer on silence gaps or the
+# max-length timer. Instead the whole spoken segment is sent only when you MUTE
+# (unmute = start listening, mute = end the question -> send). A hard safety cap
+# still flushes so the buffer can't grow forever if you never mute.
+LIVE_MUTE_TO_SEND = bool(CFG.get("live_mute_to_send", False))
+LIVE_MUTE_MAX_MS = int(CFG.get("live_mute_max_ms", 120000))  # 2 min safety cap
 # Silero VAD: use a neural voice-activity detector (instead of a raw loudness
 # threshold) to decide where an utterance starts/ends in live mode - more
 # precise boundaries, fewer merged questions, and non-speech noise ignored.
@@ -2240,11 +2250,19 @@ class LiveEngine:
             self._speech.append(in_data)
             self._silence_ms += frame_ms
             self._utt_ms += frame_ms
-        # End of utterance: a real pause, OR we've buffered enough continuous
-        # audio (so nonstop videos/calls still get answered periodically).
-        if self._have_speech and (self._silence_ms >= LIVE_SILENCE_MS
-                                  or self._utt_ms >= LIVE_MAX_MS):
-            self._flush()
+        # Decide when the utterance ends:
+        if self._have_speech:
+            if LIVE_MUTE_TO_SEND:
+                # Manual mode: the MUTE button ends the question (handled in the
+                # muted branch above). Here we only guard against an unbounded
+                # buffer if you never mute.
+                if self._utt_ms >= LIVE_MUTE_MAX_MS:
+                    self._flush()
+            # Auto mode: end on a real pause, OR after enough continuous audio
+            # (so nonstop videos/calls still get answered periodically).
+            elif (self._silence_ms >= LIVE_SILENCE_MS
+                  or self._utt_ms >= LIVE_MAX_MS):
+                self._flush()
         return (in_data, pyaudio.paContinue)
 
     def _run(self):

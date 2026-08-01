@@ -1553,6 +1553,64 @@ class TestLiveVadDecision(unittest.TestCase):
         self.assertTrue(le._have_speech)             # loudness gate takes over
 
 
+class TestLiveMuteToSend(unittest.TestCase):
+    """mute_to_send: live mode sends the whole segment only when you MUTE, not
+    on the silence/max timers."""
+
+    def tearDown(self):
+        va.CONTROLLER.set_muted(False)
+
+    def _engine(self):
+        le = va.LiveEngine()
+        le.active = True
+        le._channels = 1
+        le._rate = 16000
+
+        class FakeVad:
+            def speech_prob(self, *a):
+                return 0.9        # always "speech"
+
+            def reset(self):
+                pass
+        le._vad = FakeVad()
+        va.CONTROLLER.set_muted(False)
+        return le
+
+    def test_config_key_present(self):
+        self.assertIn("live_mute_to_send", va.DEFAULT_CONFIG)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_no_auto_flush_then_flush_on_mute(self):
+        old = va.LIVE_MUTE_TO_SEND
+        va.LIVE_MUTE_TO_SEND = True
+        le = self._engine()
+        try:
+            big = (np.ones(16000 * 8, dtype=np.int16) * 5000).tobytes()  # 8s
+            le._cb(big, 16000 * 8, None, None)
+            # past the 7s max, but mute_to_send must NOT auto-send:
+            self.assertEqual(le._q.qsize(), 0)
+            self.assertTrue(le._have_speech)
+            va.CONTROLLER.set_muted(True)            # mute -> end the question
+            le._cb(b"\x00\x00" * 320, 320, None, None)
+            self.assertEqual(le._q.qsize(), 1)       # now it's sent
+        finally:
+            va.LIVE_MUTE_TO_SEND = old
+            va.CONTROLLER.set_muted(False)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_auto_mode_still_flushes_at_max(self):
+        old = va.LIVE_MUTE_TO_SEND
+        va.LIVE_MUTE_TO_SEND = False                 # default continuous mode
+        le = self._engine()
+        try:
+            big = (np.ones(16000 * 8, dtype=np.int16) * 5000).tobytes()
+            le._cb(big, 16000 * 8, None, None)
+            self.assertEqual(le._q.qsize(), 1)       # auto-flushed at the max
+        finally:
+            va.LIVE_MUTE_TO_SEND = old
+            va.CONTROLLER.set_muted(False)
+
+
 class TestConfigConsistency(unittest.TestCase):
     """Guard against config drift that would break topic/role/vocab wiring."""
 
