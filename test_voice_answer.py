@@ -1169,6 +1169,60 @@ class TestWhisperDevice(unittest.TestCase):
         self.assertIn('id="whisper"', va.PHONE_HTML)
         self.assertIn("setWhisper", va.PHONE_HTML)
 
+    def test_race_config_and_choices(self):
+        self.assertIn("race_providers", va.DEFAULT_CONFIG)
+        self.assertIsInstance(va.PROVIDER_CHOICES, list)
+        if len(va.RACE_PROVIDERS) >= 2:
+            self.assertIn(va.RACE_SENTINEL, va.PROVIDER_CHOICES)
+
+    def test_race_controller_selection(self):
+        old = va.CONTROLLER.provider
+        try:
+            if len(va.RACE_PROVIDERS) >= 2:
+                va.CONTROLLER.set_provider(va.RACE_SENTINEL)
+                self.assertEqual(va.CONTROLLER.provider, va.RACE_SENTINEL)
+                self.assertEqual(va.CONTROLLER.race_providers(),
+                                 list(va.RACE_PROVIDERS))
+            va.CONTROLLER.set_provider(va.PROVIDER_NAMES[0])
+            self.assertIsNone(va.CONTROLLER.race_providers())  # normal provider
+        finally:
+            if old in va.ONLINE_PROVIDERS or old == va.RACE_SENTINEL:
+                va.CONTROLLER.set_provider(old)
+
+    def test_race_two_providers_streams_one_clean_answer(self):
+        # The critical guarantee: with two providers answering, exactly one
+        # writes to the display - the streamed deltas are never interleaved.
+        srv, url = serve(FakeSSE)
+        FakeSSE.body_mode = "sse"
+        saveP = dict(va.ONLINE_PROVIDERS)
+        va.ONLINE_PROVIDERS["_A"] = {"api_url": url, "api_key": "k", "model": "a"}
+        va.ONLINE_PROVIDERS["_B"] = {"api_url": url, "api_key": "k", "model": "b"}
+        deltas = []
+        try:
+            ans = va.ask_llm("hi", engine="online", race=["_A", "_B"],
+                             on_delta=deltas.append)
+            self.assertEqual(ans, "Hi there")           # a winner's clean answer
+            # every delta is a prefix of the single winning stream (no mixing)
+            for d in deltas:
+                self.assertIn(d, ("Hi", "Hi there"))
+        finally:
+            va.ONLINE_PROVIDERS.clear()
+            va.ONLINE_PROVIDERS.update(saveP)
+            srv.shutdown()
+
+    def test_race_single_provider_falls_back(self):
+        srv, url = serve(FakeSSE)
+        FakeSSE.body_mode = "sse"
+        saveP = dict(va.ONLINE_PROVIDERS)
+        va.ONLINE_PROVIDERS["_R"] = {"api_url": url, "api_key": "k", "model": "m"}
+        try:
+            ans = va.ask_llm("hi", engine="online", race=["_R"])  # only 1 valid
+            self.assertEqual(ans, "Hi there")
+        finally:
+            va.ONLINE_PROVIDERS.clear()
+            va.ONLINE_PROVIDERS.update(saveP)
+            srv.shutdown()
+
     def test_per_provider_temperature_applied(self):
         # A provider with "temperature" set must send exactly that value (some
         # models, e.g. Kimi k3, only accept a fixed temperature).

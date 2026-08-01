@@ -364,6 +364,10 @@ DEFAULT_CONFIG = {
             "model": "gemini-flash-lite-latest",
         },
     },
+    # Race mode: list 2+ provider names to query at once and show whichever
+    # answers first (a "Fastest" choice then appears in the Model dropdown).
+    # Empty = off.
+    "race_providers": [],
     # Legacy single-provider keys (still honored if online_providers is empty,
     # and overridable by the VA_ONLINE_* env vars).
     "online_api_url": "https://api.deepseek.com/v1/chat/completions",
@@ -638,6 +642,17 @@ def apply_provider(name):
 
 
 apply_provider(ONLINE_PROVIDER)   # set the initial active provider
+
+# Race mode: `race_providers` lists providers to query at once, showing the
+# fastest to answer. When 2+ valid ones are configured, a "Fastest" choice is
+# offered in the Model dropdown (alongside the individual providers).
+RACE_SENTINEL = "Fastest (race)"  # the dropdown label that means "race them"
+RACE_PROVIDERS = [n for n in (CFG.get("race_providers") or [])
+                  if n in ONLINE_PROVIDERS]
+# What the Model dropdown offers: each provider, plus the race option if usable.
+PROVIDER_CHOICES = list(PROVIDER_NAMES)
+if len(RACE_PROVIDERS) >= 2:
+    PROVIDER_CHOICES.append(RACE_SENTINEL)
 
 LIVE_THRESHOLD = int(CFG.get("live_threshold", 500))
 LIVE_SILENCE_MS = int(CFG.get("live_silence_ms", 1000))
@@ -1091,13 +1106,15 @@ HTTP = requests.Session()
 
 
 def ask_llm(text, style="", engine="offline", history=None, on_delta=None,
-            usage=None, max_tokens=None):
+            usage=None, max_tokens=None, race=None):
     """Ask the LLM. Streams: on_delta(partial_text) is called as tokens
     arrive so the UI can show the answer while it's being generated.
     `history` is a list of (question, answer) pairs for follow-up context.
     If `usage` is a dict, it is filled with token counts when available.
     `max_tokens` overrides the global answer-length cap (used by per-mode
-    caps, e.g. a short cap for Crisp Interview); None = the global cap."""
+    caps, e.g. a short cap for Crisp Interview); None = the global cap.
+    `race` (a list of provider names) sends the question to all of them at once
+    and streams the fastest to answer - online engine only."""
     system = SYSTEM_PROMPT + ((" " + style) if style else "")
     messages = [{"role": "system", "content": system}]
     for q, a in (history or []):
@@ -1118,6 +1135,8 @@ def ask_llm(text, style="", engine="offline", history=None, on_delta=None,
         except Exception:  # noqa: BLE001
             pass
     if engine == "online":
+        if race:
+            return _race_online(messages, on_delta, usage, cap, race)
         return _ask_online(messages, on_delta, usage, cap)
     return _ask_ollama(messages, on_delta, usage, cap)
 
@@ -1158,74 +1177,98 @@ def _ask_ollama(messages, on_delta=None, usage=None, cap=None):
     return "".join(parts).strip()
 
 
-def _ask_online(messages, on_delta=None, usage=None, cap=None):
+def _ask_online(messages, on_delta=None, usage=None, cap=None, provider=None,
+                should_stop=None):
     """Online path: stream a chat completion from an OpenAI-compatible API
-    (DeepSeek/Grok/Gemini/...). Parses SSE 'data:' chunks for tokens and the
+    (DeepSeek/Kimi/Gemini/...). Parses SSE 'data:' chunks for tokens and the
     usage record; returns an error string (not an exception) on HTTP errors so
     the message shows in the UI. Falls back to a non-streamed body if needed.
-    `cap` limits answer length (tokens)."""
+    `cap` limits answer length (tokens).
+
+    `provider` (a dict with api_url/api_key/model/temperature) overrides the
+    active globals - used by race mode to hit a specific provider. `should_stop`
+    is an optional callable checked while streaming; when it returns True the
+    request is abandoned (the other racer already won), saving tokens."""
     if cap is None:
         cap = MAX_ANSWER_TOKENS
-    if not ONLINE_API_KEY:
+    # Endpoint/key/model/temp come from an explicit provider (race mode) or the
+    # active globals (normal single-provider path).
+    if provider is not None:
+        url = provider.get("api_url", "")
+        key = provider.get("api_key", "")
+        model = provider.get("model", "")
+        t = provider.get("temperature")
+        temp = float(t) if isinstance(t, (int, float)) else LLM_TEMPERATURE
+    else:
+        url, key, model = ONLINE_API_URL, ONLINE_API_KEY, ONLINE_MODEL
+        temp = (LLM_TEMPERATURE if ONLINE_TEMPERATURE is None
+                else ONLINE_TEMPERATURE)
+    if not key:
         return ("No online API key set. Add your key to config.json "
                 "(\"online_api_key\") and restart.")
-    headers = {"Authorization": f"Bearer {ONLINE_API_KEY}",
+    headers = {"Authorization": f"Bearer {key}",
                "Content-Type": "application/json"}
-    # Per-provider temperature override (some models require a fixed value,
-    # e.g. Kimi k3 only accepts 1); otherwise the global default.
-    temp = LLM_TEMPERATURE if ONLINE_TEMPERATURE is None else ONLINE_TEMPERATURE
-    payload = {"model": ONLINE_MODEL, "stream": True, "messages": messages,
+    payload = {"model": model, "stream": True, "messages": messages,
                "temperature": temp,
                "stream_options": {"include_usage": True}}
     if cap > 0:
         payload["max_tokens"] = cap
-    resp = HTTP.post(ONLINE_API_URL, json=payload, headers=headers,
+    resp = HTTP.post(url, json=payload, headers=headers,
                      timeout=120, stream=True)
     if resp.status_code >= 400:
         # Surface the API's real explanation (bad model, bad key, etc.)
         body = resp.text[:500]
         log.error("online API %s: %s", resp.status_code, body)
         return (f"Online API error {resp.status_code} "
-                f"(model='{ONLINE_MODEL}'): {body[:300]}")
+                f"(model='{model}'): {body[:300]}")
     parts = []
     raw_lines = []       # kept in case the endpoint ignores stream=True
     reasoning_seen = False   # reasoning models stream 'reasoning_content' first
     finish = None            # 'stop' = done, 'length' = hit the token cap
-    for line in resp.iter_lines():
-        if not line:
-            continue
-        s = line.decode("utf-8", "replace") if isinstance(line, bytes) else line
-        if not s.startswith("data:"):
-            raw_lines.append(s)
-            continue
-        chunk = s[5:].strip()
-        if chunk == "[DONE]":
-            break
+    try:
+        for line in resp.iter_lines():
+            if should_stop is not None and should_stop():
+                return ""    # another racer won -> abandon this stream
+            if not line:
+                continue
+            s = (line.decode("utf-8", "replace")
+                 if isinstance(line, bytes) else line)
+            if not s.startswith("data:"):
+                raw_lines.append(s)
+                continue
+            chunk = s[5:].strip()
+            if chunk == "[DONE]":
+                break
+            try:
+                obj = json.loads(chunk)
+            except ValueError:
+                continue
+            if usage is not None and obj.get("usage"):
+                u = obj["usage"]
+                usage.update(prompt=u.get("prompt_tokens"),
+                             completion=u.get("completion_tokens"),
+                             total=u.get("total_tokens"))
+            choices = obj.get("choices") or []
+            if choices:
+                ch0 = choices[0]
+                delta = ch0.get("delta", {}) or {}
+                # Reasoning models (e.g. deepseek-v4) emit the chain-of-thought
+                # in 'reasoning_content' before any real answer. We don't show
+                # that, but note it so we can explain an empty answer below.
+                if delta.get("reasoning_content"):
+                    reasoning_seen = True
+                if ch0.get("finish_reason"):
+                    finish = ch0["finish_reason"]
+                piece = delta.get("content") or ""
+                if piece:
+                    parts.append(piece)
+                    if on_delta:
+                        on_delta("".join(parts))
+    finally:
         try:
-            obj = json.loads(chunk)
-        except ValueError:
-            continue
-        if usage is not None and obj.get("usage"):
-            u = obj["usage"]
-            usage.update(prompt=u.get("prompt_tokens"),
-                         completion=u.get("completion_tokens"),
-                         total=u.get("total_tokens"))
-        choices = obj.get("choices") or []
-        if choices:
-            ch0 = choices[0]
-            delta = ch0.get("delta", {}) or {}
-            # Reasoning models (e.g. deepseek-v4) emit the chain-of-thought in
-            # 'reasoning_content' before any real answer. We don't show that,
-            # but we note it so we can explain an empty answer below.
-            if delta.get("reasoning_content"):
-                reasoning_seen = True
-            if ch0.get("finish_reason"):
-                finish = ch0["finish_reason"]
-            piece = delta.get("content") or ""
-            if piece:
-                parts.append(piece)
-                if on_delta:
-                    on_delta("".join(parts))
+            resp.close()   # release the connection (esp. an abandoned racer)
+        except Exception:  # noqa: BLE001
+            pass
     if parts:
         return "".join(parts).strip()
     # No answer text arrived. Explain *why* instead of dumping raw bytes.
@@ -1242,6 +1285,83 @@ def _ask_online(messages, on_delta=None, usage=None, cap=None):
         return data["choices"][0]["message"]["content"].strip()
     except Exception:  # noqa: BLE001
         return f"Unexpected API response: {''.join(raw_lines)[:300]}"
+
+
+def _race_online(messages, on_delta=None, usage=None, cap=None,
+                 provider_names=None):
+    """Send the same question to several online providers at once and stream the
+    FIRST one that starts producing an answer; the rest are cancelled. Whoever
+    emits the first answer token wins.
+
+    Concurrency-safe display: a single lock decides the winner atomically, so
+    even if two providers respond at the exact same instant only ONE ever writes
+    to the UI - a tie can never interleave or corrupt the shown answer. The
+    losers stop streaming the moment the winner is set."""
+    provs = [(n, ONLINE_PROVIDERS[n]) for n in (provider_names or [])
+             if n in ONLINE_PROVIDERS]
+    if len(provs) == 0:                    # nothing named -> active provider
+        return _ask_online(messages, on_delta, usage, cap)
+    if len(provs) == 1:                    # only one -> just use it, no race
+        return _ask_online(messages, on_delta, usage, cap,
+                           provider=provs[0][1])
+
+    lock = threading.Lock()
+    winner = {"name": None}                # set once, under the lock
+    result = {"answer": None}              # the winner's final text
+    errors = []                            # error/empty replies from losers
+
+    def claim(name):
+        """Atomically become the winner on the first answer token. Returns True
+        only for the single provider that wins."""
+        with lock:
+            if winner["name"] is None:
+                winner["name"] = name
+                log.info("race winner: %s", name)
+            return winner["name"] == name
+
+    def run(name, prov):
+        won = {"v": False}
+
+        def od(partial):
+            # First answer token claims the race; ONLY the winner reaches the UI.
+            if claim(name):
+                won["v"] = True
+                if on_delta:
+                    on_delta(partial)
+
+        def should_stop():
+            w = winner["name"]
+            return w is not None and w != name
+
+        u = {}
+        try:
+            ans = _ask_online(messages, od, u, cap, provider=prov,
+                              should_stop=should_stop)
+        except Exception as e:  # noqa: BLE001
+            with lock:
+                errors.append(f"{name}: {e}")
+            return
+        with lock:
+            if won["v"] and result["answer"] is None:
+                result["answer"] = ans
+                if usage is not None:
+                    usage.update(u)
+            elif not won["v"]:
+                errors.append(f"{name}: {ans[:120]}")
+
+    threads = [threading.Thread(target=run, args=(n, p), daemon=True)
+               for n, p in provs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=130)
+
+    if result["answer"] is not None:
+        return result["answer"]
+    # Nobody produced an answer - surface the providers' errors if we have them.
+    if errors:
+        return "All models failed - " + " | ".join(errors[:2])
+    return "No answer from any model."
 
 
 def warm_up_llm():
@@ -1405,7 +1525,7 @@ class State:
                 "answer_mode": self.answer_mode,
                 "answer_modes": ANSWER_MODE_NAMES, "engine": self.engine,
                 "engines": ENGINE_NAMES, "provider": self.provider,
-                "providers": PROVIDER_NAMES,
+                "providers": PROVIDER_CHOICES,
                 "whisper_device": self.whisper_device,
                 "whisper_devices": WHISPER_DEVICE_MODES,
                 "whisper_active": self.whisper_active,
@@ -1503,14 +1623,24 @@ class Controller:
                 threading.Thread(target=warm_up_llm, daemon=True).start()
 
     def set_provider(self, name):
-        """Switch the active online provider (e.g. DeepSeek <-> Kimi). Reassigns
-        the online client's url/key/model via apply_provider(). No effect on the
-        offline engine."""
-        if name in ONLINE_PROVIDERS:
+        """Switch the active online provider (e.g. DeepSeek <-> Kimi), or select
+        the '{Fastest}' race option which queries several at once. Reassigns the
+        online client's url/key/model via apply_provider() for a real provider.
+        No effect on the offline engine.""".replace("{Fastest}", RACE_SENTINEL)
+        if name == RACE_SENTINEL and len(RACE_PROVIDERS) >= 2:
+            self.provider = RACE_SENTINEL
+            STATE.update(provider=self.provider)
+            log.info("online provider set: race %s", RACE_PROVIDERS)
+        elif name in ONLINE_PROVIDERS:
             self.provider = apply_provider(name)
             STATE.update(provider=self.provider)
             log.info("online provider set: %s (model=%s)",
                      self.provider, ONLINE_MODEL)
+
+    def race_providers(self):
+        """The list of providers to race for this answer, or None for the
+        normal single-provider path. Only when the 'Fastest' option is picked."""
+        return list(RACE_PROVIDERS) if self.provider == RACE_SENTINEL else None
 
     def set_whisper_device(self, mode):
         """Switch where speech-to-text runs: 'cpu', 'cuda' (GPU), or 'auto' (GPU
@@ -1960,6 +2090,7 @@ class Controller:
         answer = ask_llm(composed, style=self.style(), engine=self.engine,
                          history=self.recent_context(), usage=usage,
                          max_tokens=self.mode_max_tokens(),
+                         race=self.race_providers(),
                          on_delta=lambda t: STATE.update(answer=t))
         # Split timing: prep stage (if any) + the LLM answer stage.
         elapsed = timing_phrase(prep_secs, prep_label,
@@ -2408,6 +2539,7 @@ class LiveEngine:
                              engine=CONTROLLER.engine,
                              history=CONTROLLER.recent_context(),
                              max_tokens=CONTROLLER.mode_max_tokens(),
+                             race=CONTROLLER.race_providers(),
                              on_delta=lambda t: STATE.update(answer=t))
             ok = True
         except requests.exceptions.ConnectionError:
@@ -3638,11 +3770,11 @@ class ControlWindow:
                       CONTROLLER.set_answer_mode)
         self._opt_row("Engine", self.engine_var, ENGINE_NAMES,
                       CONTROLLER.set_engine)
-        # Provider row only when more than one online provider is configured.
+        # Provider row only when more than one choice exists (providers + race).
         self.provider_var = None
-        if len(PROVIDER_NAMES) > 1:
+        if len(PROVIDER_CHOICES) > 1:
             self.provider_var = tk.StringVar(value=CONTROLLER.provider)
-            self._opt_row("Model", self.provider_var, PROVIDER_NAMES,
+            self._opt_row("Model", self.provider_var, PROVIDER_CHOICES,
                           CONTROLLER.set_provider)
         # Speech-to-text device: CPU / GPU / Auto.
         self.whisper_var = tk.StringVar(
