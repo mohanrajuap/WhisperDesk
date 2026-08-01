@@ -510,6 +510,10 @@ WHISPER_MODEL_SIZE = os.environ.get("VA_WHISPER_MODEL", CFG["whisper_model"])
 # to CPU if the CUDA libraries/GPU aren't available; "cuda"/"cpu" force one.
 WHISPER_DEVICE = (os.environ.get("VA_WHISPER_DEVICE")
                   or CFG.get("whisper_device", "auto")).lower()
+# Selectable device modes (shown in the UI). "auto" = GPU if available else CPU.
+WHISPER_DEVICE_MODES = ["auto", "cuda", "cpu"]
+if WHISPER_DEVICE not in WHISPER_DEVICE_MODES:
+    WHISPER_DEVICE = "auto"
 WHISPER_COMPUTE_CUDA = CFG.get("whisper_compute_cuda", "float16")  # GPU precision
 WHISPER_COMPUTE_CPU = CFG.get("whisper_compute_cpu", "int8")       # CPU precision
 OLLAMA_URL = os.environ.get("VA_OLLAMA_URL", CFG["ollama_url"])
@@ -938,21 +942,24 @@ class Transcriber:
     cleaned, corrected text. One instance is created at startup and reused for
     both voice mode and live mode."""
 
-    def __init__(self, model_size=WHISPER_MODEL_SIZE):
+    def __init__(self, model_size=WHISPER_MODEL_SIZE, device=None):
         """Load the faster-whisper model once (slow) for reuse. Tries the GPU
         first when configured (much faster), and transparently falls back to
-        CPU+int8 if CUDA isn't usable - so the app always starts."""
+        CPU+int8 if CUDA isn't usable - so the app always starts. `device`
+        ('auto'/'cuda'/'cpu') overrides the configured default, for the in-app
+        device switch."""
         self.device = "cpu"
-        self.model = self._load(model_size)
+        self.model = self._load(model_size, device or WHISPER_DEVICE)
 
-    def _load(self, model_size):
-        """Build the model on the best available device. `whisper_device`
-        'auto'/'cuda' tries CUDA (float16) first; any failure - including the
+    def _load(self, model_size, want):
+        """Build the model on the requested device (`want`: auto/cuda/cpu).
+        'auto'/'cuda' try CUDA (float16) first; any failure - including the
         common missing-cuBLAS/cuDNN DLL, which only shows up at inference time -
-        falls back to CPU. Each candidate is validated with a tiny real decode
-        so a broken GPU install can't slip through and crash later."""
+        falls back to CPU. 'cpu' skips the GPU entirely. Each candidate is
+        validated with a tiny real decode so a broken GPU can't slip through and
+        crash later."""
         candidates = []
-        if WHISPER_DEVICE in ("auto", "cuda"):
+        if want in ("auto", "cuda"):
             candidates.append(("cuda", WHISPER_COMPUTE_CUDA))
         candidates.append(("cpu", WHISPER_COMPUTE_CPU))
         last = None
@@ -1304,6 +1311,8 @@ class State:
         self.answer_mode = DEFAULT_ANSWER_MODE
         self.engine = DEFAULT_ENGINE
         self.provider = ONLINE_PROVIDER   # active online provider (DeepSeek/Kimi)
+        self.whisper_device = WHISPER_DEVICE   # auto | cuda | cpu (selected mode)
+        self.whisper_active = ""          # the device actually loaded (cuda/cpu)
         self.capture = ""
         self.transcript = ""
         self.answer = ""
@@ -1374,7 +1383,11 @@ class State:
                 "answer_mode": self.answer_mode,
                 "answer_modes": ANSWER_MODE_NAMES, "engine": self.engine,
                 "engines": ENGINE_NAMES, "provider": self.provider,
-                "providers": PROVIDER_NAMES, "capture": self.capture,
+                "providers": PROVIDER_NAMES,
+                "whisper_device": self.whisper_device,
+                "whisper_devices": WHISPER_DEVICE_MODES,
+                "whisper_active": self.whisper_active,
+                "capture": self.capture,
                 "transcript": self.transcript, "answer": self.answer,
                 "elapsed": self.elapsed,
                 "history": [dict(h) for h in self.history],
@@ -1449,6 +1462,7 @@ class Controller:
         self.answer_mode = DEFAULT_ANSWER_MODE
         self.engine = DEFAULT_ENGINE
         self.provider = ONLINE_PROVIDER   # active online provider
+        self.whisper_device = WHISPER_DEVICE   # auto | cuda | cpu
         self.context = []  # last (question, answer) pairs for follow-ups
         self.muted = False
         self.mouse_control = MOUSE_CONTROL_DEFAULT
@@ -1475,6 +1489,34 @@ class Controller:
             STATE.update(provider=self.provider)
             log.info("online provider set: %s (model=%s)",
                      self.provider, ONLINE_MODEL)
+
+    def set_whisper_device(self, mode):
+        """Switch where speech-to-text runs: 'cpu', 'cuda' (GPU), or 'auto' (GPU
+        if available, else CPU). Rebuilds the Whisper model on the new device in
+        a background thread (loading is slow) and swaps it in when ready; the
+        old model keeps serving until then, so this never interrupts an answer.
+        Falls back to CPU if the GPU can't load."""
+        if mode not in WHISPER_DEVICE_MODES or not self.transcriber:
+            return
+        self.whisper_device = mode
+        STATE.update(whisper_device=mode)
+
+        def reload():
+            """Worker: build the model on `mode`, then atomically swap it in."""
+            STATE.update(answer=f"Switching speech-to-text to {mode.upper()}...")
+            try:
+                t = Transcriber(device=mode)
+                t.warmup()
+                self.transcriber = t     # swap; in-flight calls keep the old one
+                STATE.update(whisper_active=t.device,
+                             answer=f"Speech-to-text now running on "
+                             f"{t.device.upper()}.")
+                log.info("whisper device -> %s (loaded on %s)", mode, t.device)
+            except Exception as e:  # noqa: BLE001
+                log.exception("whisper device switch failed")
+                STATE.update(answer=f"Could not switch speech-to-text device: "
+                             f"{e}")
+        threading.Thread(target=reload, daemon=True).start()
 
     def set_muted(self, value):
         """Mute/unmute audio going to the model. Muting also stops any live
@@ -2972,8 +3014,12 @@ PHONE_HTML = """<!doctype html>
       <div class="row">
         <select id="amode" onchange="setMode()"></select>
         <select id="engine" onchange="setEngine()"></select>
+      </div>
+      <div class="row">
         <select id="provider" onchange="setProvider()"
                 title="Online API provider"></select>
+        <select id="whisper" onchange="setWhisper()"
+                title="Speech-to-text device (CPU / GPU)"></select>
       </div>
       <div class="row">
         <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
@@ -3143,6 +3189,28 @@ async function setProvider(){
   try{ await fetch('/provider?name=' + encodeURIComponent(sel.value),
                    {method:'POST'}); }catch(e){}
 }
+let whisperBuilt = false;
+const WLABEL = {auto:'Speech: Auto', cuda:'Speech: GPU', cpu:'Speech: CPU'};
+function syncWhisper(s){
+  const sel = document.getElementById('whisper');
+  const list = s.whisper_devices || [];
+  if (!whisperBuilt && list.length){
+    sel.innerHTML = '';
+    list.forEach(v => {
+      const o = document.createElement('option');
+      o.value = v; o.textContent = WLABEL[v] || v; sel.appendChild(o);
+    });
+    whisperBuilt = true;
+  }
+  if (document.activeElement !== sel && s.whisper_device)
+    sel.value = s.whisper_device;
+}
+async function setWhisper(){
+  const sel = document.getElementById('whisper');
+  try{ await fetch('/whisperdevice?name=' + encodeURIComponent(sel.value),
+                   {method:'POST'}); }catch(e){}
+  poll();
+}
 async function toggleLive(){
   try{ await fetch('/live', {method:'POST'}); }catch(e){}
   poll();
@@ -3290,6 +3358,7 @@ async function poll(){
     syncModes(s);
     syncEngine(s);
     syncProvider(s);
+    syncWhisper(s);
     if (s.version !== last){
       last = s.version;
       document.getElementById('capture').textContent = s.capture || 'Nothing yet.';
@@ -3385,6 +3454,11 @@ class Handler(BaseHTTPRequestHandler):
             CONTROLLER.set_provider(name)
             self._send(200, json.dumps({"ok": True,
                        "provider": CONTROLLER.provider}), "application/json")
+        elif self.path.startswith("/whisperdevice"):
+            CONTROLLER.set_whisper_device(name)
+            self._send(200, json.dumps({"ok": True,
+                       "whisper_device": CONTROLLER.whisper_device}),
+                       "application/json")
         elif self.path.startswith("/live"):
             CONTROLLER.toggle_live()
             self._send(200, json.dumps({"ok": True, "mode": CONTROLLER.mode}),
@@ -3540,6 +3614,12 @@ class ControlWindow:
             self.provider_var = tk.StringVar(value=CONTROLLER.provider)
             self._opt_row("Model", self.provider_var, PROVIDER_NAMES,
                           CONTROLLER.set_provider)
+        # Speech-to-text device: CPU / GPU / Auto.
+        self.whisper_var = tk.StringVar(
+            value=self._wlabel(CONTROLLER.whisper_device))
+        self._opt_row("Speech", self.whisper_var,
+                      [self._wlabel(m) for m in WHISPER_DEVICE_MODES],
+                      self._set_whisper_label)
         self.monitor_var = None
         if MONITOR_COUNT > 1:      # only with 2+ screens
             self.monitor_var = tk.StringVar(
@@ -3652,6 +3732,17 @@ class ControlWindow:
         if CONTROLLER.ready and not CONTROLLER.busy:
             threading.Thread(target=CONTROLLER.answer_screenshot,
                              daemon=True).start()
+
+    _WLABELS = {"auto": "Auto (GPU/CPU)", "cuda": "GPU", "cpu": "CPU"}
+
+    def _wlabel(self, mode):
+        """Whisper device mode -> friendly dropdown label."""
+        return self._WLABELS.get(mode, mode)
+
+    def _set_whisper_label(self, label):
+        """Speech dropdown -> switch the Whisper device (map label back to mode)."""
+        inv = {v: k for k, v in self._WLABELS.items()}
+        CONTROLLER.set_whisper_device(inv.get(label, "auto"))
 
     def _mon_label(self, n):
         """Monitor index -> dropdown label (0 = 'All screens', else 'Screen n')."""
@@ -3785,6 +3876,9 @@ class ControlWindow:
         if self.provider_var is not None and \
                 self.provider_var.get() != snap.get("provider"):
             self.provider_var.set(snap.get("provider"))
+        want_w = self._wlabel(snap.get("whisper_device", "auto"))
+        if self.whisper_var.get() != want_w:
+            self.whisper_var.set(want_w)
         if self.monitor_var is not None:
             want = self._mon_label(snap.get("screenshot_monitor", 1))
             if self.monitor_var.get() != want:
@@ -3865,7 +3959,9 @@ def load_models(window):
         return
     try:
         CONTROLLER.transcriber = Transcriber()
-        log.info("whisper loaded: %s", WHISPER_MODEL_SIZE)
+        log.info("whisper loaded: %s on %s", WHISPER_MODEL_SIZE,
+                 CONTROLLER.transcriber.device)
+        STATE.update(whisper_active=CONTROLLER.transcriber.device)  # cuda/cpu
         CONTROLLER.transcriber.warmup()  # pay the first-decode cost now, not
         #                                  on the user's first real question
     except Exception:  # noqa: BLE001

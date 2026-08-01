@@ -1124,6 +1124,51 @@ class TestOnlineProviders(unittest.TestCase):
         self.assertIn('id="provider"', va.PHONE_HTML)
         self.assertIn("setProvider", va.PHONE_HTML)
 
+
+class TestWhisperDevice(unittest.TestCase):
+    """The CPU / GPU / Auto speech-to-text device selector."""
+
+    def test_modes_defined(self):
+        self.assertEqual(set(va.WHISPER_DEVICE_MODES), {"auto", "cuda", "cpu"})
+
+    def test_config_keys_present(self):
+        self.assertIn("whisper_device", va.DEFAULT_CONFIG)
+        self.assertIn("whisper_compute_cuda", va.DEFAULT_CONFIG)
+
+    def test_snapshot_exposes_device(self):
+        s = va.STATE.snapshot()
+        self.assertIn(s["whisper_device"], va.WHISPER_DEVICE_MODES)
+        self.assertEqual(s["whisper_devices"], va.WHISPER_DEVICE_MODES)
+
+    def test_set_device_updates_state(self):
+        import unittest.mock as mock
+        old, old_mode = va.CONTROLLER.transcriber, va.CONTROLLER.whisper_device
+        va.CONTROLLER.transcriber = object()   # any truthy value (guard passes)
+
+        class _Fake:                            # stand in for a reloaded model
+            device = "cpu"
+
+            def warmup(self):
+                pass
+        try:
+            # Patch Transcriber so the background reload doesn't load a real
+            # model; we only assert the mode/state path here.
+            with mock.patch.object(va, "Transcriber", return_value=_Fake()):
+                va.CONTROLLER.set_whisper_device("cpu")
+                self.assertEqual(va.CONTROLLER.whisper_device, "cpu")
+                self.assertEqual(va.STATE.snapshot()["whisper_device"], "cpu")
+                time.sleep(0.1)                 # let the reload thread run
+            va.CONTROLLER.set_whisper_device("bogus")   # invalid -> ignored
+            self.assertEqual(va.CONTROLLER.whisper_device, "cpu")
+        finally:
+            va.CONTROLLER.whisper_device = old_mode
+            va.STATE.update(whisper_device=old_mode)
+            va.CONTROLLER.transcriber = old
+
+    def test_ui_present(self):
+        self.assertIn('id="whisper"', va.PHONE_HTML)
+        self.assertIn("setWhisper", va.PHONE_HTML)
+
     def test_per_provider_temperature_applied(self):
         # A provider with "temperature" set must send exactly that value (some
         # models, e.g. Kimi k3, only accept a fixed temperature).
@@ -1179,6 +1224,12 @@ class TestEndpointRouting(unittest.TestCase):
         with mock.patch.object(va.CONTROLLER, "set_provider") as f:
             self.assertTrue(self._post("/provider?name=Kimi").json()["ok"])
         f.assert_called_once_with("Kimi")
+
+    def test_whisperdevice(self):
+        import unittest.mock as mock
+        with mock.patch.object(va.CONTROLLER, "set_whisper_device") as f:
+            self.assertTrue(self._post("/whisperdevice?name=cpu").json()["ok"])
+        f.assert_called_once_with("cpu")
 
     def test_monitor(self):
         import unittest.mock as mock
@@ -1329,9 +1380,10 @@ class TestSnapshotContract(unittest.TestCase):
         s = va.STATE.snapshot()
         for key in ("version", "mode", "status", "role", "roles", "topic",
                     "topics", "answer_mode", "answer_modes", "engine",
-                    "engines", "provider", "providers", "capture",
-                    "transcript", "answer", "elapsed", "history", "muted",
-                    "mouse_control", "screenshot_monitor", "monitors"):
+                    "engines", "provider", "providers", "whisper_device",
+                    "whisper_devices", "capture", "transcript", "answer",
+                    "elapsed", "history", "muted", "mouse_control",
+                    "screenshot_monitor", "monitors"):
             self.assertIn(key, s, key)
 
     def test_types_sane(self):
