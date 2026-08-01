@@ -3526,42 +3526,57 @@ function renderHistory(h){
   }
   document.getElementById('hlabel').style.display = h.length ? '' : 'none';
 }
-async function poll(){
+function render(s){
+  const [txt,cls] = labelFor(s);
+  const b = document.getElementById('badge');
+  if (s.muted){ b.textContent = 'MUTED'; b.className = 'badge muted'; }
+  else { b.textContent = txt; b.className = 'badge ' + cls; }
+  // Equalizer animates whenever the mic is live: voice recording, or any
+  // time Live mode is on (it keeps listening even while answering).
+  const hearing = (s.mode === 'voice') || (s.mode === 'live');
+  document.getElementById('wave').classList.toggle('on', hearing);
+  document.getElementById('scan').classList.toggle('on', s.status === 'reading');
+  const mb = document.getElementById('mutebtn');
+  mb.textContent = s.muted ? 'Unmute' : 'Mute';
+  mb.classList.toggle('muted', s.muted);
+  syncRoles(s);
+  syncTopics(s);
+  syncMonitors(s);
+  syncModes(s);
+  syncEngine(s);
+  syncProvider(s);
+  syncWhisper(s);
+  if (s.version > last){          // '>' so a stale fallback poll can't regress
+    last = s.version;
+    document.getElementById('capture').textContent = s.capture || 'Nothing yet.';
+    document.getElementById('transcript').textContent = s.transcript || '-';
+    renderAnswer(document.getElementById('answer'), s.answer || 'Waiting...');
+    document.getElementById('meta').textContent =
+      s.elapsed ? ('⏱ ' + s.elapsed) : '';
+    renderHistory(s.history || []);
+  }
+}
+async function poll(){                 // fallback / catch-all
   try{
     const r = await fetch('/state',{cache:'no-store'});
-    const s = await r.json();
-    const [txt,cls] = labelFor(s);
-    const b = document.getElementById('badge');
-    if (s.muted){ b.textContent = 'MUTED'; b.className = 'badge muted'; }
-    else { b.textContent = txt; b.className = 'badge ' + cls; }
-    // Equalizer animates whenever the mic is live: voice recording, or any
-    // time Live mode is on (it keeps listening even while answering).
-    const hearing = (s.mode === 'voice') || (s.mode === 'live');
-    document.getElementById('wave').classList.toggle('on', hearing);
-    document.getElementById('scan').classList.toggle('on', s.status === 'reading');
-    const mb = document.getElementById('mutebtn');
-    mb.textContent = s.muted ? 'Unmute' : 'Mute';
-    mb.classList.toggle('muted', s.muted);
-    syncRoles(s);
-    syncTopics(s);
-    syncMonitors(s);
-    syncModes(s);
-    syncEngine(s);
-    syncProvider(s);
-    syncWhisper(s);
-    if (s.version !== last){
-      last = s.version;
-      document.getElementById('capture').textContent = s.capture || 'Nothing yet.';
-      document.getElementById('transcript').textContent = s.transcript || '-';
-      renderAnswer(document.getElementById('answer'), s.answer || 'Waiting...');
-      document.getElementById('meta').textContent =
-        s.elapsed ? ('⏱ ' + s.elapsed) : '';
-      renderHistory(s.history || []);
-    }
+    render(await r.json());
   }catch(e){}
 }
+// Real-time push: /stream sends the state the instant it changes, so streamed
+// answers render with ~no lag (instead of waiting for the next poll). The slow
+// poll below is only a safety net if the stream drops.
+let es = null;
+function startStream(){
+  try{
+    es = new EventSource('/stream');
+    es.onmessage = (e) => { try{ render(JSON.parse(e.data)); }catch(_){} };
+    es.onerror = () => { try{ es.close(); }catch(_){}
+                         es = null; setTimeout(startStream, 2000); };
+  }catch(e){ es = null; }
+}
 applyFont();
-setInterval(poll, 400);
+startStream();
+setInterval(poll, 1500);
 poll();
 </script>
 </body></html>
@@ -3570,10 +3585,15 @@ poll();
 
 class Handler(BaseHTTPRequestHandler):
     """The phone/LAN web server. GET '/' serves PHONE_HTML (the whole UI); GET
-    '/state' returns the STATE snapshot the pages poll ~2x/s. POST endpoints
-    (/topic, /role, /mode, /engine, /live, /mute, /reask, /elaborate,
-    /screenshot, /monitor, ...) invoke the matching CONTROLLER action; the
-    heavier ones run in a daemon thread so the request returns immediately."""
+    '/state' returns the STATE snapshot the pages poll; GET '/stream' is a live
+    Server-Sent-Events push. POST endpoints (/topic, /role, /mode, /engine,
+    /live, /mute, /reask, /elaborate, /screenshot, /monitor, ...) invoke the
+    matching CONTROLLER action; the heavier ones run in a daemon thread so the
+    request returns immediately."""
+
+    # HTTP/1.1 so the SSE stream flushes to the client immediately (keep-alive);
+    # all fixed responses set Content-Length via _send, so this is safe.
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):
         """Silence the default per-request stderr logging (pythonw has no
@@ -3590,13 +3610,55 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        """/state -> JSON snapshot the pages poll; '/' or '/index' -> the UI."""
+        """/state -> JSON snapshot the pages poll; /stream -> live SSE push;
+        '/' or '/index' -> the UI."""
         if self.path.startswith("/state"):
             self._send(200, json.dumps(STATE.snapshot()), "application/json")
+        elif self.path.startswith("/stream"):
+            self._send_sse()
         elif self.path == "/" or self.path.startswith("/index"):
             self._send(200, PHONE_HTML, "text/html; charset=utf-8")
         else:
             self._send(404, "not found", "text/plain")
+
+    def _send_sse(self):
+        """Server-Sent Events: push the state snapshot the instant `version`
+        changes, so the page renders streamed answers with almost no lag
+        (instead of waiting for the next poll). Runs in this request's own
+        thread (ThreadingHTTPServer), and ends when the client disconnects
+        (a write raises). A periodic comment keeps the connection alive.
+
+        Uses HTTP/1.1 chunked transfer encoding (written by hand, since
+        BaseHTTPRequestHandler won't frame a streaming body on its own)."""
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+
+            def chunk(payload):
+                # one HTTP/1.1 chunk: <hex length>\r\n <bytes> \r\n
+                self.wfile.write(f"{len(payload):X}\r\n".encode("ascii")
+                                 + payload + b"\r\n")
+                self.wfile.flush()
+
+            last = -1
+            ticks = 0
+            while True:
+                snap = STATE.snapshot()
+                if snap["version"] != last:
+                    last = snap["version"]
+                    chunk(b"data: " + json.dumps(snap).encode("utf-8") + b"\n\n")
+                    ticks = 0
+                else:
+                    ticks += 1
+                    if ticks >= 300:      # ~15s heartbeat (300 * 50ms)
+                        chunk(b": ping\n\n")
+                        ticks = 0
+                time.sleep(0.05)          # ~20 checks/s -> <=50ms display lag
+        except Exception:  # noqa: BLE001 - client closed or write failed
+            pass
 
     def do_POST(self):
         """Dispatch an action endpoint to the matching CONTROLLER method. The

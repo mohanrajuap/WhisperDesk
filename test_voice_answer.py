@@ -983,6 +983,37 @@ class TestWebEndpoints(unittest.TestCase):
         html = requests.get(self.url + "/", timeout=5).text
         self.assertIn("toggleMute", html)
 
+    def test_sse_stream_pushes_updates(self):
+        # /stream must push a state change in real time (near-zero lag).
+        r = requests.get(self.url + "/stream", stream=True, timeout=5)
+        self.assertIn("text/event-stream", r.headers.get("Content-Type", ""))
+        got = {"seen": False}
+
+        def read():
+            for line in r.iter_lines():
+                if line and line.startswith(b"data:"):
+                    try:
+                        if json.loads(line[5:]).get("answer") == "SSE_UNIT":
+                            got["seen"] = True
+                            break
+                    except Exception:
+                        pass
+        th = threading.Thread(target=read, daemon=True)
+        th.start()
+        time.sleep(0.2)
+        va.STATE.update(answer="SSE_UNIT")     # push a change
+        th.join(timeout=3)
+        try:
+            r.close()
+        except Exception:
+            pass
+        self.assertTrue(got["seen"], "SSE did not push the update")
+
+    def test_sse_ui_wired(self):
+        html = requests.get(self.url + "/", timeout=5).text
+        self.assertIn("EventSource", html)
+        self.assertIn("/stream", html)
+
 
 class TestPersistentHistory(unittest.TestCase):
     """History is saved to disk and reloaded on a fresh State."""
