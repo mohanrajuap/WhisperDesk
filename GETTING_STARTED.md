@@ -31,12 +31,27 @@ This guide takes you from nothing to a working app in a few minutes.
 
 ## 3. Install the Python packages
 
-In the app folder:
+In the app folder, run the installer — it asks whether you want a **CPU** or
+**GPU (NVIDIA)** setup and installs everything accordingly:
 ```
-pip install -r requirements.txt
+python install.py
 ```
-This installs audio capture, the local speech-to-text engine, and the input
-libraries.
+- **CPU** works on any machine.
+- **GPU** is much faster but needs an NVIDIA card with a recent driver. If the
+  GPU can't be used, the app automatically falls back to CPU.
+
+Then confirm everything installed correctly:
+```
+python verify_install.py
+```
+It checks the dependencies, the speech-to-text model (CPU and GPU), the audio
+device, and the voice detector, printing `PASS` / `WARN` / `FAIL` for each.
+`WARN` just means an optional feature is off; `FAIL` means re-run `install.py`.
+
+> Prefer to do it manually? `pip install -r requirements.txt` installs the core
+> packages (add `nvidia-cublas-cu12 nvidia-cudnn-cu12 nvidia-cuda-runtime-cu12`
+> for GPU). The `install.py` route is recommended - it handles the GPU packages
+> and the Python-3.13 OCR quirk for you.
 
 ## 4. Choose how the AI answers
 

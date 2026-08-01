@@ -12,6 +12,9 @@ numpy>=1.24
 # the bundled silero_vad.onnx model. No torch needed. If absent, live mode
 # falls back to the loudness threshold.
 onnxruntime>=1.16
-# Optional - only for the "Screenshot -> Ask" (screen OCR) feature:
+# Optional - only for the "Screenshot -> Ask" (screen OCR) feature. rapidocr's
+# 1.3+ wheels don't exist for Python 3.13, and the app loads OCR lazily, so the
+# marker skips it on 3.13+ instead of failing the whole install. On 3.13 the
+# screenshot-OCR feature is simply unavailable (everything else still works).
 mss>=9.0.1
-rapidocr-onnxruntime>=1.3.0
+rapidocr-onnxruntime>=1.3.0; python_version < "3.12"
