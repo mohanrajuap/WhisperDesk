@@ -351,6 +351,15 @@ DEFAULT_CONFIG = {
             "model": "kimi-k2.7-code-highspeed",
             "temperature": 1,
         },
+        "Gemini": {
+            # Google Gemini via its OpenAI-compatible endpoint. Fast, low
+            # latency - good for real-time interview use. Get a free key at
+            # https://aistudio.google.com/apikey and paste it below.
+            "api_url": "https://generativelanguage.googleapis.com/v1beta/"
+                       "openai/chat/completions",
+            "api_key": "",
+            "model": "gemini-2.5-flash",
+        },
     },
     # Legacy single-provider keys (still honored if online_providers is empty,
     # and overridable by the VA_ONLINE_* env vars).
