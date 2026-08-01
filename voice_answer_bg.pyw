@@ -1346,6 +1346,7 @@ def _race_online(messages, on_delta=None, usage=None, cap=None,
                 result["answer"] = ans
                 if usage is not None:
                     usage.update(u)
+                    usage["provider"] = name   # record who won the race
             elif not won["v"]:
                 errors.append(f"{name}: {ans[:120]}")
 
@@ -1641,6 +1642,17 @@ class Controller:
         """The list of providers to race for this answer, or None for the
         normal single-provider path. Only when the 'Fastest' option is picked."""
         return list(RACE_PROVIDERS) if self.provider == RACE_SENTINEL else None
+
+    def answered_by(self, usage):
+        """Which model produced the answer, for the 'who answered' label. In a
+        race it's the winner (set in `usage['provider']`); otherwise the chosen
+        online provider, or 'Offline' for the local model."""
+        if self.engine != "online":
+            return "Offline"
+        who = (usage or {}).get("provider")   # race winner, if any
+        if who:
+            return who
+        return self.provider if self.provider != RACE_SENTINEL else None
 
     def set_whisper_device(self, mode):
         """Switch where speech-to-text runs: 'cpu', 'cuda' (GPU), or 'auto' (GPU
@@ -2095,6 +2107,9 @@ class Controller:
         # Split timing: prep stage (if any) + the LLM answer stage.
         elapsed = timing_phrase(prep_secs, prep_label,
                                 time.monotonic() - t0)
+        who = self.answered_by(usage)     # which model produced the answer
+        if who and elapsed:
+            elapsed += f"  ·  by {who}"
         self.remember(text, answer)
         STATE.add_history(text, answer)
         cap = (f"{capture_label}  |  {self.topic} / {self.answer_mode} / "
@@ -2105,8 +2120,8 @@ class Controller:
             cap += f"  |  {elapsed}"
         STATE.update(status="idle", transcript=text, answer=answer, capture=cap,
                      elapsed=elapsed)
-        log.info("answered ok (topic=%s mode=%s engine=%s tokens=%s time=%s)",
-                 self.topic, self.answer_mode, self.engine,
+        log.info("answered ok (topic=%s mode=%s engine=%s by=%s tokens=%s "
+                 "time=%s)", self.topic, self.answer_mode, self.engine, who,
                  usage.get("total"), elapsed)
 
 
@@ -2533,13 +2548,14 @@ class LiveEngine:
                      f"{CONTROLLER.answer_mode} / {CONTROLLER.engine}")
         ok = False
         elapsed = ""
+        usage = {}
         t0 = time.monotonic()
         try:
             answer = ask_llm(composed, style=CONTROLLER.style(),
                              engine=CONTROLLER.engine,
                              history=CONTROLLER.recent_context(),
                              max_tokens=CONTROLLER.mode_max_tokens(),
-                             race=CONTROLLER.race_providers(),
+                             race=CONTROLLER.race_providers(), usage=usage,
                              on_delta=lambda t: STATE.update(answer=t))
             ok = True
         except requests.exceptions.ConnectionError:
@@ -2547,6 +2563,9 @@ class LiveEngine:
         except Exception as e:  # noqa: BLE001
             answer = f"Error: {e}"
         elapsed = timing_phrase(hear_secs, "heard", time.monotonic() - t0)
+        who = CONTROLLER.answered_by(usage) if ok else None
+        if who and elapsed:
+            elapsed += f"  ·  by {who}"
         if ok:
             CONTROLLER.remember(text, answer)
             STATE.add_history(text, answer)

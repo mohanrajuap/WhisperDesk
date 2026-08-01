@@ -1223,6 +1223,35 @@ class TestWhisperDevice(unittest.TestCase):
             va.ONLINE_PROVIDERS.update(saveP)
             srv.shutdown()
 
+    def test_race_records_winner_in_usage(self):
+        # The 'who answered' label reads usage['provider'] - the race winner.
+        srv, url = serve(FakeSSE)
+        FakeSSE.body_mode = "sse"
+        saveP = dict(va.ONLINE_PROVIDERS)
+        va.ONLINE_PROVIDERS["_A"] = {"api_url": url, "api_key": "k", "model": "a"}
+        va.ONLINE_PROVIDERS["_B"] = {"api_url": url, "api_key": "k", "model": "b"}
+        u = {}
+        try:
+            va.ask_llm("hi", engine="online", race=["_A", "_B"], usage=u)
+            self.assertIn(u.get("provider"), ("_A", "_B"))   # winner recorded
+        finally:
+            va.ONLINE_PROVIDERS.clear()
+            va.ONLINE_PROVIDERS.update(saveP)
+            srv.shutdown()
+
+    def test_answered_by_label(self):
+        old_e, old_p = va.CONTROLLER.engine, va.CONTROLLER.provider
+        try:
+            va.CONTROLLER.engine = "online"
+            va.CONTROLLER.provider = va.PROVIDER_NAMES[0]
+            self.assertEqual(va.CONTROLLER.answered_by({}), va.PROVIDER_NAMES[0])
+            self.assertEqual(va.CONTROLLER.answered_by({"provider": "Kimi"}),
+                             "Kimi")            # race winner wins the label
+            va.CONTROLLER.engine = "offline"
+            self.assertEqual(va.CONTROLLER.answered_by({}), "Offline")
+        finally:
+            va.CONTROLLER.engine, va.CONTROLLER.provider = old_e, old_p
+
     def test_per_provider_temperature_applied(self):
         # A provider with "temperature" set must send exactly that value (some
         # models, e.g. Kimi k3, only accept a fixed temperature).
