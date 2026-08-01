@@ -355,10 +355,13 @@ DEFAULT_CONFIG = {
             # Google Gemini via its OpenAI-compatible endpoint. Fast, low
             # latency - good for real-time interview use. Get a free key at
             # https://aistudio.google.com/apikey and paste it below.
+            # 'gemini-flash-lite-latest' is an alias that always points to the
+            # current fast "lite" model, so it won't 404 when Google retires a
+            # specific version (e.g. gemini-2.5-flash is gone for new keys).
             "api_url": "https://generativelanguage.googleapis.com/v1beta/"
                        "openai/chat/completions",
             "api_key": "",
-            "model": "gemini-2.5-flash",
+            "model": "gemini-flash-lite-latest",
         },
     },
     # Legacy single-provider keys (still honored if online_providers is empty,
