@@ -363,6 +363,15 @@ DEFAULT_CONFIG = {
             "api_key": "",
             "model": "gemini-flash-lite-latest",
         },
+        "Groq": {
+            # Groq - the lowest-latency provider (custom LPU chips, ~200ms to
+            # first token, non-reasoning). Free key at https://console.groq.com
+            # /keys. llama-3.3-70b-versatile balances speed + quality;
+            # llama-3.1-8b-instant is even faster.
+            "api_url": "https://api.groq.com/openai/v1/chat/completions",
+            "api_key": "",
+            "model": "llama-3.3-70b-versatile",
+        },
     },
     # Race mode: list 2+ provider names to query at once and show whichever
     # answers first (a "Fastest" choice then appears in the Model dropdown).
