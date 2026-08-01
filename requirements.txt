@@ -1,5 +1,9 @@
 PyAudioWPatch>=0.2.12.7
 faster-whisper>=1.0.0
+# Optional GPU acceleration for Whisper (NVIDIA only). With these installed and
+# whisper_device="auto", transcription runs on the GPU (~3-5x faster); without
+# them the app automatically falls back to CPU. Install all three:
+#   pip install nvidia-cublas-cu12 nvidia-cudnn-cu12 nvidia-cuda-runtime-cu12
 requests>=2.31.0
 keyboard>=0.13.5
 mouse>=0.7.1

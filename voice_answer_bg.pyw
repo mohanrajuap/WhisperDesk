@@ -140,6 +140,37 @@ except ImportError:
     log.error("pyaudiowpatch not installed. Run: pip install PyAudioWPatch")
     sys.exit(1)
 
+def _register_cuda_dlls():
+    """Windows GPU fix: pip's CUDA runtime (nvidia-cublas-cu12 / -cudnn-cu12 /
+    -cuda-runtime-cu12) installs its DLLs under site-packages/nvidia/*/bin, but
+    that folder isn't on the Windows DLL search path - so ctranslate2 can't find
+    cublas64_12.dll and GPU Whisper fails at inference. Add those dirs to PATH +
+    the DLL search path BEFORE faster-whisper is imported. Harmless (and a no-op)
+    when the CUDA packages aren't installed, i.e. on CPU-only machines."""
+    try:
+        import glob
+        import site
+        roots = list(site.getsitepackages())
+        try:
+            roots.append(site.getusersitepackages())
+        except Exception:  # noqa: BLE001
+            pass
+        bindirs = []
+        for r in roots:
+            bindirs += glob.glob(os.path.join(r, "nvidia", "*", "bin"))
+        if bindirs:
+            os.environ["PATH"] = (os.pathsep.join(bindirs) + os.pathsep
+                                  + os.environ.get("PATH", ""))
+            for d in bindirs:
+                try:
+                    os.add_dll_directory(d)
+                except Exception:  # noqa: BLE001
+                    pass
+    except Exception:  # noqa: BLE001 - GPU is optional; never block startup
+        pass
+
+
+_register_cuda_dlls()   # must run before faster-whisper loads the CUDA libs
 try:
     from faster_whisper import WhisperModel
 except ImportError:
@@ -155,9 +186,13 @@ DEFAULT_CONFIG = {
     "text_key": "caps lock",       # hold this to type
     "hold_seconds": 0.8,           # how long to hold before it activates
     "enters_to_send": 2,           # presses of Enter that end typing
-    "whisper_model": "base",       # tiny | base | small.en | small | medium.en
-    #                                base is fast on CPU (~0.8s/utterance);
-    #                                small.en is ~2.4x slower but more accurate
+    "whisper_model": "base",       # tiny | base | small.en | distil-small.en |
+    #                                distil-medium.en | medium.en | distil-large-v3
+    #                                On GPU a distil-* model is both faster than
+    #                                base-on-CPU AND more accurate.
+    "whisper_device": "auto",      # auto = use the GPU if available, else CPU
+    "whisper_compute_cuda": "float16",  # GPU precision (float16 | int8_float16)
+    "whisper_compute_cpu": "int8",      # CPU precision
     "ollama_model": "llama3.2:3b",
     "ollama_url": "http://localhost:11434/api/chat",
     "web_port": 8600,
@@ -471,6 +506,12 @@ CFG = load_config()
 
 # Environment variables still override config.json if set.
 WHISPER_MODEL_SIZE = os.environ.get("VA_WHISPER_MODEL", CFG["whisper_model"])
+# Where Whisper runs. "auto" tries the GPU (CUDA) and transparently falls back
+# to CPU if the CUDA libraries/GPU aren't available; "cuda"/"cpu" force one.
+WHISPER_DEVICE = (os.environ.get("VA_WHISPER_DEVICE")
+                  or CFG.get("whisper_device", "auto")).lower()
+WHISPER_COMPUTE_CUDA = CFG.get("whisper_compute_cuda", "float16")  # GPU precision
+WHISPER_COMPUTE_CPU = CFG.get("whisper_compute_cpu", "int8")       # CPU precision
 OLLAMA_URL = os.environ.get("VA_OLLAMA_URL", CFG["ollama_url"])
 OLLAMA_MODEL = os.environ.get("VA_OLLAMA_MODEL", CFG["ollama_model"])
 
@@ -898,9 +939,42 @@ class Transcriber:
     both voice mode and live mode."""
 
     def __init__(self, model_size=WHISPER_MODEL_SIZE):
-        """Load the faster-whisper model once (slow) for reuse. CPU + int8 is
-        the fast/light choice on machines without a configured GPU."""
-        self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
+        """Load the faster-whisper model once (slow) for reuse. Tries the GPU
+        first when configured (much faster), and transparently falls back to
+        CPU+int8 if CUDA isn't usable - so the app always starts."""
+        self.device = "cpu"
+        self.model = self._load(model_size)
+
+    def _load(self, model_size):
+        """Build the model on the best available device. `whisper_device`
+        'auto'/'cuda' tries CUDA (float16) first; any failure - including the
+        common missing-cuBLAS/cuDNN DLL, which only shows up at inference time -
+        falls back to CPU. Each candidate is validated with a tiny real decode
+        so a broken GPU install can't slip through and crash later."""
+        candidates = []
+        if WHISPER_DEVICE in ("auto", "cuda"):
+            candidates.append(("cuda", WHISPER_COMPUTE_CUDA))
+        candidates.append(("cpu", WHISPER_COMPUTE_CPU))
+        last = None
+        for device, compute in candidates:
+            try:
+                model = WhisperModel(model_size, device=device,
+                                     compute_type=compute)
+                if np is not None:   # validate: a real decode loads CUDA libs
+                    segs, _ = model.transcribe(
+                        np.zeros(8000, dtype=np.float32), beam_size=1,
+                        language=WHISPER_LANGUAGE, vad_filter=False,
+                        condition_on_previous_text=False)
+                    for _ in segs:
+                        pass
+                self.device = device
+                log.info("whisper '%s' on %s (%s)", model_size, device, compute)
+                return model
+            except Exception as e:  # noqa: BLE001
+                last = e
+                log.warning("whisper load on %s failed (%s); trying next",
+                            device, str(e)[:120])
+        raise last if last else RuntimeError("whisper failed to load")
 
     def warmup(self):
         """Run one throwaway decode on silence at startup. The very first real
