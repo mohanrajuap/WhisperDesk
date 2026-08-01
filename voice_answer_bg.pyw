@@ -403,22 +403,21 @@ DEFAULT_CONFIG = {
     "whisper_language": "en",     # force transcript language ("" = auto)
     # Comma-separated technical terms fed to Whisper as a hint so it stops
     # mangling them. Add your own domain words here.
-    "whisper_vocab": "grep, awk, sed, chmod, chown, kubectl, bash, cron, "
-                     "crontab, systemd, ssh, scp, rsync, tar, gzip, regex, "
-                     "vim, PL/SQL, SQL, SELECT, JOIN, GROUP BY, ORDER BY, "
-                     "subquery, index, schema, primary key, foreign key, "
-                     "stored procedure, trigger, cursor, shell script, "
-                     "Python, Linux, Unix, Java, JavaScript, TypeScript, "
-                     "Node.js, React, Angular, Vue, C, C++, C#, .NET, Go, "
-                     "golang, Rust, Ruby, Rails, PHP, Laravel, Swift, Kotlin, "
-                     "Docker, Kubernetes, Git, GitHub, API, REST, JSON, YAML, "
-                     "XML, XSD, XSLT, pom.xml, web.xml, settings.xml, "
-                     "config file, .properties, .yaml, .json, .xml, "
-                     "async, await, lambda, pointer, closure, recursion, "
-                     "polymorphism, inheritance, interface, dependency "
-                     "injection, garbage collection, big O, hash map, "
-                     "linked list, binary tree, HTTP, TCP, compiler, "
-                     "runtime, framework",
+    # Keep this list FOCUSED. Whisper's keyword boosting DILUTES when the vocab
+    # is large - a 185-term dump made it mis-hear "Mockito" as "Mochato", while
+    # a tight list gets it right. So this holds only the most common,
+    # frequently-misheard terms across the app's domains; anything more specific
+    # goes in topic_vocab below (boosted only when that topic is active, keeping
+    # the effective list short).
+    "whisper_vocab": "XML, JSON, YAML, SQL, HTML, CSS, pom.xml, settings.xml, "
+                     "web.xml, Java, Python, JavaScript, TypeScript, Kotlin, "
+                     "Spring, Hibernate, JPA, JDBC, Maven, Gradle, JUnit, "
+                     "TestNG, Mockito, Selenium, WebDriver, Cucumber, Docker, "
+                     "Kubernetes, kubectl, Git, GitHub, Jenkins, Kafka, Redis, "
+                     "API, REST, HTTP, HTTPS, JWT, OAuth, gRPC, JVM, JDK, "
+                     "Servlet, Tomcat, async, await, polymorphism, inheritance, "
+                     "recursion, mutex, semaphore, deadlock, microservices, "
+                     "dependency injection, grep, SELECT, JOIN, primary key",
     # Extra Whisper vocabulary added only when a matching topic is selected,
     # so domain words in that area transcribe better (topic-aware hearing).
     "topic_vocab": {
@@ -1058,7 +1057,11 @@ class Transcriber:
             vad_filter=WHISPER_VAD,
             beam_size=beam_size or WHISPER_BEAM,   # higher = more accurate
             language=WHISPER_LANGUAGE,             # skip language detection
-            initial_prompt=vocab or WHISPER_VOCAB,  # vocabulary hint
+            # Bias the decoder toward our tech vocabulary. `hotwords` is the
+            # purpose-built keyword-boosting knob: unlike initial_prompt it
+            # applies to the WHOLE utterance (not just the first 30s window), so
+            # terms like XML / Mockito / pom.xml are recognised throughout.
+            hotwords=vocab or WHISPER_VOCAB,
             condition_on_previous_text=False,      # avoid hallucination drift
             compression_ratio_threshold=2.4,       # drop gibberish
             log_prob_threshold=-1.0,
