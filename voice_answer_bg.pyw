@@ -198,6 +198,12 @@ DEFAULT_CONFIG = {
     "web_port": 8600,
     "hotkey_toggle": "ctrl+alt+r",
     "hotkey_quit": "ctrl+alt+q",
+    # Hidden / background mode: launch with NO visible window and no console
+    # (control it from the phone page and the hotkeys). Use --hidden on the
+    # command line or set start_hidden to true. Ctrl+Alt+W brings the window
+    # back at any time (hotkey_show).
+    "hotkey_show": "ctrl+alt+w",
+    "start_hidden": False,
     "default_topic": "General",
     # Topic -> context automatically added before your question. Add your own.
     "topics": {
@@ -736,6 +742,13 @@ ENTERS_TO_SEND = max(1, int(CFG["enters_to_send"]))
 
 HOTKEY_TOGGLE = os.environ.get("VA_HOTKEY", CFG["hotkey_toggle"])
 HOTKEY_QUIT = os.environ.get("VA_HOTKEY_QUIT", CFG["hotkey_quit"])
+# Show/hide the PC window at any time (handy when started hidden).
+HOTKEY_SHOW = os.environ.get("VA_HOTKEY_SHOW",
+                             CFG.get("hotkey_show", "ctrl+alt+w"))
+# Background mode: no visible window and no console. Enabled only when the
+# user opts in - via `--hidden` on the command line or "start_hidden": true
+# in config.json. Everything else behaves exactly the same.
+START_HIDDEN = "--hidden" in sys.argv or bool(CFG.get("start_hidden", False))
 WEB_PORT = int(os.environ.get("VA_WEB_PORT", CFG["web_port"]))
 
 # --------------------------------------------------------------------------- #
@@ -4196,6 +4209,28 @@ class ControlWindow:
             self.status.config(text="talk: Right Ctrl  |  type / live: buttons")
         self.root.after(250, self._refresh)
 
+    def _toggle_visible(self):
+        """Show or hide the PC window (the Ctrl+Alt+W hotkey; used to get the
+        window back when the app started hidden). Runs on the Tk main thread
+        via root.after(), so it's safe from the hotkey thread.
+
+        Note: on Windows, a window withdrawn before it was ever shown can't be
+        re-shown by Tk's deiconify() alone - the Tk state goes 'normal' but the
+        OS window stays hidden. Force ShowWindow() so it really appears."""
+        try:
+            if self.root.state() == "withdrawn":
+                self.root.deiconify()
+                hwnd = int(self.root.winfo_id())   # toplevel HWND on Windows
+                if hwnd:
+                    ctypes.windll.user32.ShowWindow(
+                        wintypes.HWND(hwnd), 5)   # 5 = SW_SHOW
+                self.root.lift()
+                self.root.focus_force()
+            else:
+                self.root.withdraw()
+        except Exception:  # noqa: BLE001 - window may already be destroyed
+            pass
+
     def run(self):
         """Enter the Tk event loop on the main thread (blocks until closed)."""
         self.root.mainloop()
@@ -4248,6 +4283,10 @@ def main():
             pass
         return
     window = ControlWindow(phone_url)
+    if START_HIDDEN:
+        # Background mode: no visible window, no taskbar entry. The phone
+        # page + hotkeys drive everything; Ctrl+Alt+W brings the window back.
+        window.root.withdraw()
 
     threading.Thread(target=load_models, args=(window,), daemon=True).start()
     if CONTROLLER.engine == "offline":
@@ -4258,7 +4297,11 @@ def main():
         keyboard.add_hotkey(HOTKEY_TOGGLE, CONTROLLER.toggle)
         keyboard.add_hotkey(HOTKEY_QUIT,
                             lambda: window.root.after(0, window.root.destroy))
-        log.info("hotkeys ready: %s / %s", HOTKEY_TOGGLE, HOTKEY_QUIT)
+        keyboard.add_hotkey(HOTKEY_SHOW,
+                            lambda: window.root.after(0,
+                                                      window._toggle_visible))
+        log.info("hotkeys ready: %s / %s / %s", HOTKEY_TOGGLE, HOTKEY_QUIT,
+                 HOTKEY_SHOW)
     except Exception:  # noqa: BLE001
         log.exception("keyboard hotkeys unavailable")
 

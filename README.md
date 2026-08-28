@@ -91,6 +91,18 @@ pythonw voice_answer_bg.pyw
 ```
 A small control window appears on the PC.
 
+**Hidden / background mode** — run it with **no window, no console, and no
+taskbar entry** (the PC control window stays out of sight; drive everything
+from the phone page and the hotkeys):
+```
+pythonw voice_answer_bg.pyw --hidden
+```
+or double-click **`Start Voice Answer (hidden).bat`**, or set
+`"start_hidden": true` in `config.json` so every launch is hidden. The phone
+URL is still written to `PHONE_URL.txt`. Press **`Ctrl+Alt+W`** any time to
+show the window again (also configurable as `hotkey_show`). The app remains a
+normal, visible `pythonw.exe` process in Task Manager.
+
 **On the PC control window you also get:**
 - **Check connections** — tests both engines at once and shows the result:
   whether Ollama is running and the model is pulled (offline), and whether the
