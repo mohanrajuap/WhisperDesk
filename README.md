@@ -79,29 +79,36 @@ The window stays on top so you can see it over Teams/Zoom.
 `voice_answer_bg.pyw` puts the **recording control on the PC** and shows the
 **answer on your phone**. On the PC you get a small always-on-top Record/Stop
 button *and* a global hotkey; the transcript and answer appear only on the phone
-(the phone page has no controls — it's display-only). It's a normal, visible
-process in Task Manager (not hidden from Windows).
+(the phone page has no controls — it's display-only). Three launch modes:
+normal (window visible), hidden (no window, driven from phone + hotkeys), and
+GUI (same as normal). The PC window is invisible to Teams/Zoom screen-share
+capture.
 
-**Start it (easiest — like opening any app):** double-click
-**`make_shortcut.vbs`** once to put a **"Voice Answer"** icon on your Desktop,
-then launch from that icon. You can also double-click **`Start Voice
-Answer.bat`** in this folder, or run it manually:
-```
-pythonw voice_answer_bg.pyw
-```
-A small control window appears on the PC.
+### Launch modes
 
-**Hidden / background mode** — run it with **no window, no console, and no
-taskbar entry** (the PC control window stays out of sight; drive everything
-from the phone page and the hotkeys):
-```
-pythonw voice_answer_bg.pyw --hidden
-```
-or double-click **`Start Voice Answer (hidden).bat`**, or set
-`"start_hidden": true` in `config.json` so every launch is hidden. The phone
-URL is still written to `PHONE_URL.txt`. Press **`Ctrl+Alt+W`** any time to
-show the window again (also configurable as `hotkey_show`). The app remains a
-normal, visible `pythonw.exe` process in Task Manager.
+`voice_answer_bg.pyw` has three launch modes, selectable via command-line
+arguments or the batch files:
+
+| Mode | How to launch | What runs |
+|------|---------------|-----------|
+| **Normal** | `pythonw voice_answer_bg.pyw` or `Start Voice Answer.bat` | `ControlWindow` (PC controls, always-on-top) **+** `PhoneGuiWindow` (background sync, hidden from capture) |
+| **GUI** | `Start Voice Answer GUI.bat` or `--gui` | `PhoneGuiWindow` only — the phone-like GUI on the PC, hidden from capture |
+| **Hidden** | `Start Voice Answer (hidden).bat` or `--hidden` | `ControlWindow` only, hidden (withdraw); drive from phone + hotkeys |
+
+Or double-click **`make_shortcut.vbs`** once to put a **"Voice Answer"**
+icon on your Desktop. Set `"start_hidden": true` in `config.json` to make
+every launch hidden.
+
+When hidden, press **`Ctrl+Alt+W`** any time to show the window again (also
+configurable as `hotkey_show`). The phone URL is still written to
+`PHONE_URL.txt`.
+
+**Hidden-from-capture GUI** — the `PhoneGuiWindow` uses
+`SetWindowDisplayAffinity` with `WDA_EXCLUDEFROMCAPTURE` so it is **invisible
+to Teams/Zoom screen-share capture** (DXGI Desktop Duplication). It shows
+normally on your desktop but vanishes from any app sharing your screen. The
+real top-level OS HWND is used (via `GetAncestor`) so the protection applies
+reliably even through Tk's embedded handle.
 
 **On the PC control window you also get:**
 - **Check connections** — tests both engines at once and shows the result:
@@ -250,6 +257,12 @@ outgoing LLM request (endpoint, model, params, and the full messages) to
 `voice_answer.log`. The API key lives in the HTTP header and is **never** logged.
 
 More phone niceties:
+- **Scrollable answer** — the answer uses a scrollable `tk.Text` widget
+  instead of a fixed label. Mouse wheel scrolls through long answers. During
+  streaming, your scroll position is preserved so mid-stream scrolling is not
+  reset. When the answer finishes, it scrolls to the top so you see the
+  beginning. Precision trackpad/wheel deltas are accumulated so slow scrolls
+  still work.
 - **Code blocks** — commands, code, and SQL render in a monospace card with
   their own **Copy** button; explanation stays as normal prose.
 - **A− / A+** buttons resize the answer text (remembered on that device).
