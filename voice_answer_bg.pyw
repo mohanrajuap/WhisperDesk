@@ -101,6 +101,20 @@ import threading
 import subprocess
 import ctypes
 from ctypes import wintypes
+
+# SetWindowDisplayAffinity constants (User32.dll) -- hides a window from
+# DXGI/Desktop Duplication capture used by Teams/Zoom screen sharing.
+# WDA_EXCLUDEFROMCAPTURE (0x00000011): window invisible in screen-share capture.
+# Requires DWM composition enabled and a top-level window HWND.
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+GA_ROOT = 2   # GetAncestor flag: get the real top-level OS window handle
+try:
+    ctypes.windll.user32.SetWindowDisplayAffinity.argtypes = (
+        wintypes.HWND, wintypes.DWORD)
+    ctypes.windll.user32.SetWindowDisplayAffinity.restype = ctypes.c_bool
+    _DXVA_AVAILABLE = True
+except (AttributeError, OSError):
+    _DXVA_AVAILABLE = False
 from urllib.parse import urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -749,6 +763,7 @@ HOTKEY_SHOW = os.environ.get("VA_HOTKEY_SHOW",
 # user opts in - via `--hidden` on the command line or "start_hidden": true
 # in config.json. Everything else behaves exactly the same.
 START_HIDDEN = "--hidden" in sys.argv or bool(CFG.get("start_hidden", False))
+START_GUI = "--gui" in sys.argv
 WEB_PORT = int(os.environ.get("VA_WEB_PORT", CFG["web_port"]))
 
 # --------------------------------------------------------------------------- #
@@ -4263,6 +4278,520 @@ def load_models(window):
     log.info("ready")
 
 
+# ---------------------- PhoneGuiWindow (hidden-from-screen-share) ------------------ #
+class PhoneGuiWindow:
+    """A normal resizable Tk window that mirrors the phone URL controls.
+    SetWindowDisplayAffinity (WDA_NONE) makes it invisible to Teams/Zoom
+    screen-share capture while it remains visible on-screen."""
+
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("Voice Answer")
+        self.root.geometry("420x600")
+        self.root.attributes("-topmost", True)
+        # Hide from taskbar (WS_EX_TOOLWINDOW on Windows).
+        self.root.attributes("-toolwindow", True)
+        self.root.configure(bg=UI_BG)
+
+        # Apply WDA_NONE after the window is mapped so it's invisible to capture.
+        self.root.after(200, self._apply_affinity)
+        # Ensure the window is fully laid out before mainloop() takes over.
+        self.root.update_idletasks()
+
+        # ---- Header ---- #
+        header = tk.Frame(self.root, bg=UI_BG)
+        header.pack(fill="x", padx=12, pady=(10, 4))
+        tk.Label(header, text="Voice Answer", fg=UI_ACCENT, bg=UI_BG,
+                 font=("Segoe UI", 13, "bold")).pack(side="left")
+        self.badge = tk.Label(header, text="idle", fg=UI_MUTED, bg=UI_BG,
+                              font=("Segoe UI", 9))
+        self.badge.pack(side="right")
+
+        # ---- Settings panel ---- #
+        panel = tk.Frame(self.root, bg=UI_BG)
+        panel.pack(fill="x", padx=12, pady=4)
+
+        self.role_var = tk.StringVar(value=CONTROLLER.role)
+        self.topic_var = tk.StringVar(value=CONTROLLER.topic)
+        self.amode_var = tk.StringVar(value=CONTROLLER.answer_mode)
+        self.engine_var = tk.StringVar(value=CONTROLLER.engine)
+        self._opt_row(panel, "Role", self.role_var, ROLE_NAMES,
+                      CONTROLLER.set_role)
+        self.topic_om = self._opt_row(
+            panel, "Topic", self.topic_var,
+            ROLES.get(CONTROLLER.role, TOPIC_NAMES), CONTROLLER.set_topic)
+        self._built_topics = "|".join(
+            ROLES.get(CONTROLLER.role, TOPIC_NAMES))
+        self._opt_row(panel, "Mode", self.amode_var, ANSWER_MODE_NAMES,
+                      CONTROLLER.set_answer_mode)
+        self._opt_row(panel, "Engine", self.engine_var, ENGINE_NAMES,
+                      CONTROLLER.set_engine)
+        self.provider_var = None
+        if len(PROVIDER_CHOICES) > 1:
+            self.provider_var = tk.StringVar(value=CONTROLLER.provider)
+            self._opt_row(panel, "Model", self.provider_var,
+                          PROVIDER_CHOICES, CONTROLLER.set_provider)
+        self.whisper_var = tk.StringVar(
+            value={"auto": "Auto", "cuda": "GPU", "cpu": "CPU"}.get(
+                CONTROLLER.whisper_device, "Auto"))
+        self._opt_row(panel, "Speech", self.whisper_var,
+                      ["Auto", "GPU", "CPU"], self._set_whisper)
+        self.monitor_var = None
+        if MONITOR_COUNT > 1:
+            self.monitor_var = tk.StringVar(
+                value=f"Screen {CONTROLLER.screenshot_monitor}"
+                if CONTROLLER.screenshot_monitor > 0 else "All screens")
+            labels = [f"Screen {i}" for i in range(1, MONITOR_COUNT + 1)] \
+                + ["All screens"]
+            self._opt_row(panel, "Screen", self.monitor_var, labels,
+                          self._set_monitor)
+
+        # ---- Action buttons ---- #
+        btn_row = tk.Frame(self.root, bg=UI_BG)
+        btn_row.pack(fill="x", padx=12, pady=4)
+        self.voice_btn = self._btn(btn_row, "🎤 Voice",
+                                    CONTROLLER.toggle, UI_SURFACE, UI_TEXT)
+        self.voice_btn.pack(side="left", expand=True, fill="x", padx=(0, 4))
+        self.kb_btn = self._btn(btn_row, "⌨ Keyboard",
+                                 self._kb_clicked, UI_SURFACE, UI_TEXT)
+        self.kb_btn.pack(side="left", expand=True, fill="x", padx=4)
+        self.live_btn = self._btn(btn_row, "🔴 Live",
+                                  CONTROLLER.toggle_live, UI_SURFACE, UI_TEXT)
+        self.live_btn.pack(side="left", expand=True, fill="x", padx=4)
+        self.mute_btn = self._btn(btn_row, "🔇 Mute",
+                                  CONTROLLER.toggle_muted, UI_SURFACE, UI_TEXT)
+        self.mute_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+
+        # ---- More actions ---- #
+        row2 = tk.Frame(self.root, bg=UI_BG)
+        row2.pack(fill="x", padx=12, pady=4)
+        self._btn(row2, "📸 Screenshot → Ask",
+                  self._shot_clicked, UI_SURFACE, UI_TEXT).pack(
+                      side="left", expand=True, fill="x", padx=(0, 4))
+        self._btn(row2, "🔄 Re-ask",
+                  lambda: threading.Thread(target=CONTROLLER.reask,
+                                          daemon=True).start(),
+                  UI_SURFACE, UI_TEXT).pack(
+                      side="left", expand=True, fill="x", padx=4)
+        self._btn(row2, "✅ Check",
+                  self._check_clicked, UI_SURFACE, UI_TEXT).pack(
+                      side="left", expand=True, fill="x", padx=(4, 0))
+
+        # ---- Ask bar ---- #
+        askbar = tk.Frame(self.root, bg=UI_BG)
+        askbar.pack(fill="x", padx=12, pady=4)
+        self.ask_var = tk.StringVar()
+        tk.Entry(askbar, textvariable=self.ask_var,
+                 font=("Segoe UI", 10), bg=UI_SURFACE, fg=UI_TEXT,
+                 insertbackground=UI_TEXT, relief="flat",
+                 highlightthickness=0).pack(side="left", fill="x", expand=True,
+                                            padx=(0, 4))
+        self._btn(askbar, "Ask",
+                  lambda: self._do_ask(False), UI_ACCENT, "white").pack(
+                      side="left", padx=(0, 2))
+        self._btn(askbar, "New",
+                  lambda: self._do_ask(True), UI_SURFACE, UI_TEXT).pack(
+                      side="left")
+
+        # ---- Follow-up buttons ---- #
+        fu_row = tk.Frame(self.root, bg=UI_BG)
+        fu_row.pack(fill="x", padx=12, pady=4)
+        fu_btns = [
+            self._btn(fu_row, lbl,
+                      lambda k=kind: threading.Thread(
+                          target=lambda: CONTROLLER.elaborate(k),
+                          daemon=True).start(),
+                      UI_SURFACE, UI_TEXT)
+            for lbl, kind in [("📝 Example", "example"),
+                              ("📖 Explain more", "explain"),
+                              ("💡 Simpler", "simpler")]
+        ]
+        fu_btns[0].pack(side="left", expand=True, fill="x", padx=(0, 4))
+        fu_btns[1].pack(side="left", expand=True, fill="x", padx=(0, 4))
+        fu_btns[2].pack(side="left", expand=True, fill="x")  # last — no trailing pad
+
+        # ---- Transcript / question ---- #
+        self.transcript_lbl = tk.Label(self.root, text="—", fg=UI_MUTED,
+                                        bg=UI_BG, font=("Segoe UI", 9),
+                                        wraplength=390, anchor="w", justify="left")
+        self.transcript_lbl.pack(fill="x", padx=12, pady=(4, 2))
+
+        # ---- Answer card ---- #
+        ans_frame = tk.Frame(self.root, bg=UI_SURFACE)
+        ans_frame.pack(fill="both", expand=True, padx=12, pady=6)
+        ans_head = tk.Frame(ans_frame, bg=UI_SURFACE)
+        ans_head.pack(fill="x")
+        tk.Label(ans_head, text="Answer", fg=UI_MUTED, bg=UI_SURFACE,
+                 font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.font_size = [20]
+        tk.Button(ans_head, text="A-", command=self._font_minus,
+                  bg=UI_SURFACE, fg=UI_TEXT, relief="flat", bd=0,
+                  cursor="hand2", font=("Segoe UI", 8)).pack(side="right")
+        tk.Button(ans_head, text="A+", command=self._font_plus,
+                  bg=UI_SURFACE, fg=UI_TEXT, relief="flat", bd=0,
+                  cursor="hand2", font=("Segoe UI", 8)).pack(side="right")
+        # Scrollable text widget for the answer (replaces Label).
+        ans_scroll = tk.Scrollbar(ans_frame)
+        ans_scroll.pack(side="right", fill="y")
+        self.answer_txt = tk.Text(ans_frame, height=8, wrap="word",
+                                  bg=UI_SURFACE, fg=UI_TEXT,
+                                  font=("Segoe UI", self.font_size[0]),
+                                  relief="flat", highlightthickness=0,
+                                  state="disabled", yscrollcommand=ans_scroll.set)
+        self.answer_txt.pack(side="left", fill="both", expand=True, pady=(2, 0))
+        ans_scroll.config(command=self.answer_txt.yview)
+        self.answer_txt.tag_configure("muted", foreground=UI_MUTED)
+        self.answer_txt.tag_configure("code", font=("Consolas", 10))
+        self._set_answer_text("Waiting... use Voice or Keyboard to ask a question.",
+                              muted=True)
+        # Mouse wheel scrolling works on disabled widgets too. Bound to the
+        # text AND the scrollbar (a wheel over the bar otherwise does nothing),
+        # and deltas are accumulated so precision wheels/trackpads that send
+        # small increments still scroll.
+        self.answer_txt.bind("<MouseWheel>", self._wheel)
+        ans_scroll.bind("<MouseWheel>", self._wheel)
+        self.meta_lbl = tk.Label(ans_frame, text="", fg=UI_MUTED,
+                                  bg=UI_SURFACE, font=("Segoe UI", 8))
+        self.meta_lbl.pack(fill="x")
+
+        # ---- History ---- #
+        hist_head = tk.Frame(self.root, bg=UI_BG)
+        hist_head.pack(fill="x", padx=12, pady=(4, 0))
+        tk.Label(hist_head, text="History", fg=UI_MUTED, bg=UI_BG,
+                 font=("Segoe UI", 9, "bold")).pack(side="left")
+        tk.Button(hist_head, text="Clear", command=self._clear_history,
+                  bg=UI_BG, fg=UI_MUTED, relief="flat", bd=0,
+                  cursor="hand2", font=("Segoe UI", 8)).pack(side="right")
+        self.history_list = tk.Text(self.root, height=4, bg=UI_SURFACE,
+                                    fg=UI_MUTED, font=("Segoe UI", 8),
+                                    relief="flat", highlightthickness=0)
+        self.history_list.pack(fill="x", padx=12, pady=(0, 8))
+
+        self.root.after(250, self._refresh)
+
+    def enable(self):
+        """Called by load_models() once models are ready — unlock the UI."""
+        CONTROLLER.ready = True
+
+    def _btn(self, parent, text, cmd, bg, fg):
+        return tk.Button(parent, text=text, command=cmd,
+                         font=("Segoe UI", 9, "bold"),
+                         bg=bg, fg=fg, activebackground=bg, activeforeground=fg,
+                         relief="flat", bd=0, highlightthickness=0,
+                         disabledforeground=UI_MUTED, cursor="hand2",
+                         padx=6, pady=7)
+
+    def _opt_row(self, parent, label, var, names, cmd):
+        row = tk.Frame(parent, bg=UI_BG)
+        row.pack(fill="x", pady=2)
+        tk.Label(row, text=label, width=7, anchor="w", fg=UI_MUTED, bg=UI_BG,
+                 font=("Segoe UI", 9)).pack(side="left")
+        om = tk.OptionMenu(row, var, *names, command=cmd)
+        om.config(bg=UI_SURFACE, fg=UI_TEXT, activebackground=UI_SURFACE,
+                  activeforeground=UI_TEXT, relief="flat", bd=0,
+                  highlightthickness=0, font=("Segoe UI", 9), anchor="w",
+                  cursor="hand2", indicatoron=True)
+        om["menu"].config(bg=UI_SURFACE, fg=UI_TEXT,
+                          activebackground=UI_ACCENT, activeforeground="white",
+                          bd=0)
+        om.pack(side="left", fill="x", expand=True)
+        return om
+
+    def _rebuild_topic_menu(self, topics):
+        menu = self.topic_om["menu"]
+        menu.delete(0, "end")
+        for t in topics:
+            menu.add_command(
+                label=t, command=lambda v=t: (self.topic_var.set(v),
+                                              CONTROLLER.set_topic(v)))
+
+    def _set_whisper(self, label):
+        inv = {"Auto": "auto", "GPU": "cuda", "CPU": "cpu"}
+        CONTROLLER.set_whisper_device(inv.get(label, "auto"))
+
+    def _set_monitor(self, label):
+        if label.startswith("All"):
+            CONTROLLER.set_screenshot_monitor(0)
+        else:
+            CONTROLLER.set_screenshot_monitor(int(label.split()[-1]))
+
+    def _kb_clicked(self):
+        if CONTROLLER.mode == "text":
+            KEYS.stop_text_mode(send=True)
+        else:
+            KEYS.start_text_mode()
+
+    def _shot_clicked(self):
+        if CONTROLLER.ready and not CONTROLLER.busy:
+            threading.Thread(target=CONTROLLER.answer_screenshot,
+                             daemon=True).start()
+
+    def _check_clicked(self):
+        threading.Thread(target=self._run_check, daemon=True).start()
+
+    def _run_check(self):
+        res = check_connections()
+        STATE.update(answer=res)
+        try:
+            self.root.after(0, lambda: messagebox.showinfo(
+                "Connection check", res))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _do_ask(self, new_session):
+        text = self.ask_var.get().strip()
+        if not text:
+            return
+        self.ask_var.set("")
+        if new_session:
+            STATE.history_clear()
+        threading.Thread(target=CONTROLLER.answer_text,
+                         args=(text, new_session), daemon=True).start()
+
+    def _font_plus(self):
+        self.font_size[0] = min(self.font_size[0] + 2, 32)
+        self._apply_fonts()
+
+    def _font_minus(self):
+        self.font_size[0] = max(self.font_size[0] - 2, 12)
+        self._apply_fonts()
+
+    def _apply_fonts(self):
+        """Resize both the prose and the code-block fonts together (A+/A−)."""
+        size = self.font_size[0]
+        self.answer_txt.config(font=("Segoe UI", size))
+        self.answer_txt.tag_configure("code",
+                                      font=("Consolas", max(8, size - 10)))
+
+    def _clear_history(self):
+        STATE.history_clear()
+        self.history_list.delete("1.0", "end")
+
+    def _set_answer_text(self, text, muted=False):
+        """Set answer text widget content, optionally styled as muted.
+
+        Skips the rebuild when the text is unchanged — the 250ms refresh calls
+        this constantly, and a delete+reinsert of the same content snaps the
+        scroll position back to the top, which is why the answer appeared
+        un-scrollable. While streaming, only the newly arrived text is appended
+        (O(delta) instead of re-rendering the whole answer every poll) and the
+        first visible line is preserved so a mid-stream scroll isn't reset;
+        when an answer finishes, _refresh scrolls to the top."""
+        prev = getattr(self, '_last_answer', None)
+        if text == prev:
+            return  # unchanged — nothing to rebuild (a rebuild resets the view)
+        # Remember the first visible line so a streaming update keeps position.
+        try:
+            top = self.answer_txt.index("@0,0")
+        except tk.TclError:
+            top = "1.0"
+        self.answer_txt.config(state="normal")
+        if muted:
+            self.answer_txt.delete("1.0", "end")
+            self.answer_txt.insert("1.0", text, "muted")
+            self._in_code = False
+        elif prev and text.startswith(prev):
+            # Streaming continuation — insert only the new part. Tagging keeps
+            # the fence state (`_in_code`) left by the previous content.
+            self._insert_stream_delta(text[len(prev):])
+        else:
+            # Fresh/replaced answer — full rebuild.
+            self.answer_txt.delete("1.0", "end")
+            self._insert_full(text)
+        self.answer_txt.config(state="disabled")
+        self._last_answer = text
+        if getattr(self, '_streaming', False):
+            self.answer_txt.yview(top)  # mid-stream — keep the user's position
+        else:
+            self.answer_txt.yview_moveto(0)  # fresh/completed answer — from top
+
+    def _insert_full(self, text):
+        """Insert a complete answer with code-block rendering (split on ```)."""
+        self._in_code = False
+        parts = text.split("```")
+        for i, part in enumerate(parts):
+            if not part:
+                continue
+            if i % 2 == 1:  # inside backtick fence = code
+                self.answer_txt.insert("end", part, "code")
+            else:
+                self.answer_txt.insert("end", part)
+        self._in_code = (len(parts) - 1) % 2 == 1  # open fence if odd count
+
+    def _insert_stream_delta(self, delta):
+        """Append newly streamed text, tagging code spans from the fence state
+        left by the existing content. O(len(delta)) — not a full re-render."""
+        parts = delta.split("```")
+        for i, part in enumerate(parts):
+            if not part:
+                continue
+            if (self._in_code + i) % 2 == 1:  # currently inside a code fence
+                self.answer_txt.insert("end", part, "code")
+            else:
+                self.answer_txt.insert("end", part)
+        self._in_code = (self._in_code + len(parts) - 1) % 2
+
+    def _render_answer(self, text):
+        self._set_answer_text(text, muted=False)
+
+    def _wheel(self, event):
+        """Scroll the answer widget on a mouse wheel event. Windows notches are
+        multiples of 120, but precision wheels/trackpads can send smaller
+        deltas; accumulate them so a slow scroll still moves (the old
+        int(-delta/120) rounded small deltas to 0 and did nothing)."""
+        accum = getattr(self, '_wheel_accum', 0) + event.delta
+        steps = int(accum / 120)
+        if steps:
+            self._wheel_accum = accum - steps * 120
+            self.answer_txt.yview_scroll(-steps, "units")
+        else:
+            self._wheel_accum = accum
+
+    def _apply_affinity(self):
+        """After the window is mapped, apply SetWindowDisplayAffinity so it
+        is invisible to Teams/Zoom screen-share capture (DXGI/Desktop Duplication).
+        Uses WDA_EXCLUDEFROMCAPTURE with the real top-level HWND (via GetAncestor)."""
+        if not _DXVA_AVAILABLE:
+            log.warning("SetWindowDisplayAffinity not available on this system")
+            return
+        try:
+            hwnd = int(self.root.winfo_id())
+            if hwnd == 0:
+                self.root.after(100, self._apply_affinity)
+                return
+            # GetAncestor(GA_ROOT) returns the real top-level OS HWND.
+            # Tk's winfo_id() returns an embedded handle that the API rejects.
+            root_hwnd = ctypes.windll.user32.GetAncestor(
+                wintypes.HWND(hwnd), GA_ROOT)
+            if not root_hwnd:
+                root_hwnd = wintypes.HWND(hwnd)
+            ok = ctypes.windll.user32.SetWindowDisplayAffinity(
+                root_hwnd, WDA_EXCLUDEFROMCAPTURE)
+            if ok:
+                log.info("SetWindowDisplayAffinity applied (hwnd=%s)", root_hwnd)
+            else:
+                err = ctypes.windll.kernel32.GetLastError()
+                log.warning("SetWindowDisplayAffinity failed, error=%d", err)
+        except Exception as e:  # noqa: BLE001
+            log.warning("SetWindowDisplayAffinity exception: %s", e)
+
+    def _refresh(self):
+        snap = STATE.snapshot()
+        mode, status = snap["mode"], snap["status"]
+        muted = snap.get("muted", False)
+
+        # Track streaming: suppress scroll-to-top during token streaming.
+        # When processing ends, scroll to top so user sees the full answer.
+        if status == "processing":
+            self._streaming = True
+        elif getattr(self, '_streaming', False):
+            self._streaming = False
+            # Processing just ended — scroll to top to show the complete answer.
+            self.answer_txt.after(0, lambda: self.answer_txt.yview_moveto(0))
+
+        # Badge
+        if status == "reading":
+            self.badge.config(text="READING SCREEN", fg=UI_AMBER)
+        elif mode == "live":
+            lbl = "LIVE - answering" if status == "processing" \
+                else "LIVE - listening"
+            self.badge.config(text=lbl, fg=UI_RED)
+        elif mode == "voice" or status == "recording":
+            self.badge.config(text="VOICE - recording", fg=UI_RED)
+        elif mode == "text":
+            self.badge.config(text="TEXT - typing", fg=UI_BLUE)
+        elif status == "processing":
+            self.badge.config(text="PROCESSING", fg=UI_AMBER)
+        else:
+            self.badge.config(text="idle", fg=UI_MUTED)
+
+        # Mute button
+        self.mute_btn.config(
+            text="🔇 Unmute" if muted else "🔇 Mute",
+            bg=UI_RED if muted else UI_SURFACE,
+            fg="white" if muted else UI_TEXT,
+            activebackground=UI_RED if muted else UI_SURFACE)
+
+        # Live button
+        if mode == "live":
+            self.live_btn.config(text="⏹ Stop Live", bg=UI_RED, fg="white",
+                                  activebackground=UI_RED)
+        else:
+            self.live_btn.config(
+                text="🔴 Live",
+                bg=UI_SURFACE if mode == "idle" else UI_MUTED,
+                fg=UI_TEXT,
+                state="normal" if CONTROLLER.ready and mode == "idle"
+                else "disabled")
+
+        # Voice button
+        if status == "recording":
+            self.voice_btn.config(text="⏹ Stop Recording", bg=UI_RED,
+                                   fg="white", activebackground=UI_RED)
+        elif mode == "text":
+            self.voice_btn.config(text="🎤 Voice", state="disabled",
+                                   bg=UI_SURFACE, fg=UI_MUTED)
+        else:
+            self.voice_btn.config(
+                text="🎤 Voice",
+                bg=UI_GREEN if CONTROLLER.ready else UI_SURFACE,
+                fg="white" if CONTROLLER.ready else UI_MUTED,
+                state="normal" if CONTROLLER.ready else "disabled")
+
+        # Dropdowns sync
+        if self.role_var.get() != snap.get("role"):
+            self.role_var.set(snap.get("role"))
+        topics = snap.get("topics") or TOPIC_NAMES
+        sig = "|".join(topics)
+        if sig != self._built_topics:
+            self._rebuild_topic_menu(topics)
+            self._built_topics = sig
+        if self.topic_var.get() != snap.get("topic"):
+            self.topic_var.set(snap.get("topic"))
+        if self.amode_var.get() != snap.get("answer_mode"):
+            self.amode_var.set(snap.get("answer_mode"))
+        if self.engine_var.get() != snap.get("engine"):
+            self.engine_var.set(snap.get("engine"))
+        if self.provider_var is not None and \
+                self.provider_var.get() != snap.get("provider"):
+            self.provider_var.set(snap.get("provider"))
+        want_w = {"auto": "Auto", "cuda": "GPU", "cpu": "CPU"}.get(
+            snap.get("whisper_device", "auto"), "Auto")
+        if self.whisper_var.get() != want_w:
+            self.whisper_var.set(want_w)
+        if self.monitor_var is not None:
+            mon = snap.get("screenshot_monitor", 1)
+            want = "All screens" if mon == 0 else f"Screen {mon}"
+            if self.monitor_var.get() != want:
+                self.monitor_var.set(want)
+
+        # Transcript & answer
+        txt = snap.get("transcript", "")
+        self.transcript_lbl.config(
+            text=("Q: " + txt) if txt else "—")
+        self._render_answer(snap.get("answer", ""))
+        elapsed = snap.get("elapsed", "")
+        tokens = snap.get("tokens", "")
+        meta = " ".join(x for x in [elapsed, tokens] if x)
+        self.meta_lbl.config(text=meta)
+
+        # History — rebuild only when the visible history actually changed
+        # (avoids re-rendering the widget on every 250ms poll).
+        history = snap.get("history", [])
+        hist_sig = tuple((h.get("q") or "")[:60] + "\x00" + (h.get("a") or "")[:60]
+                         for h in history[-10:])
+        if hist_sig != getattr(self, '_hist_sig', None):
+            self._hist_sig = hist_sig
+            self.history_list.delete("1.0", "end")
+            for h in history[-10:]:
+                q = (h.get("q") or "")[:60]
+                a = (h.get("a") or "")[:60]
+                self.history_list.insert("end", f"Q: {q}\n")
+                self.history_list.insert("end", f"A: {a}\n\n")
+
+        self.root.after(250, self._refresh)
+
+
 def main():
     """Entry point: start the web server, build the PC window, kick off model
     loading, register the global hotkeys + hold-keys (+ mouse control if
@@ -4282,38 +4811,74 @@ def main():
         except Exception:  # noqa: BLE001
             pass
         return
-    window = ControlWindow(phone_url)
-    if START_HIDDEN:
-        # Background mode: no visible window, no taskbar entry. The phone
-        # page + hotkeys drive everything; Ctrl+Alt+W brings the window back.
-        window.root.withdraw()
+    # Three launch modes:
+    #   --hidden : phone URL only, no windows at all
+    #   --gui    : only the PhoneGuiWindow (hidden-from-capture), no ControlWindow
+    #   normal   : both ControlWindow and PhoneGuiWindow shown
 
-    threading.Thread(target=load_models, args=(window,), daemon=True).start()
-    if CONTROLLER.engine == "offline":
-        threading.Thread(target=warm_up_llm, daemon=True).start()
+    window = None
+    phone_gui = None
 
-    try:
-        import keyboard
-        keyboard.add_hotkey(HOTKEY_TOGGLE, CONTROLLER.toggle)
-        keyboard.add_hotkey(HOTKEY_QUIT,
-                            lambda: window.root.after(0, window.root.destroy))
-        keyboard.add_hotkey(HOTKEY_SHOW,
-                            lambda: window.root.after(0,
-                                                      window._toggle_visible))
-        log.info("hotkeys ready: %s / %s / %s", HOTKEY_TOGGLE, HOTKEY_QUIT,
-                 HOTKEY_SHOW)
-    except Exception:  # noqa: BLE001
-        log.exception("keyboard hotkeys unavailable")
+    if START_GUI:
+        # GUI mode: PhoneGuiWindow owns the sole Tk root + mainloop.
+        # ControlWindow is not created at all.
+        phone_gui = PhoneGuiWindow()
+        threading.Thread(target=load_models, args=(phone_gui,), daemon=True).start()
+        if CONTROLLER.engine == "offline":
+            threading.Thread(target=warm_up_llm, daemon=True).start()
+        try:
+            import keyboard
+            keyboard.add_hotkey(HOTKEY_TOGGLE, CONTROLLER.toggle)
+            keyboard.add_hotkey(HOTKEY_QUIT,
+                                lambda: phone_gui.root.after(0,
+                                                            phone_gui.root.destroy))
+            log.info("hotkeys ready: %s / %s", HOTKEY_TOGGLE, HOTKEY_QUIT)
+        except Exception:  # noqa: BLE001
+            log.exception("keyboard hotkeys unavailable")
+        KEYS.install()
+        if MOUSE_CONTROL_DEFAULT:
+            if CONTROLLER.set_mouse_control(True):
+                log.info("mouse control auto-enabled from config")
+            else:
+                log.warning("mouse_control set but 'mouse' package missing")
+        phone_gui.root.mainloop()
 
-    KEYS.install()
-
-    if MOUSE_CONTROL_DEFAULT:
-        if CONTROLLER.set_mouse_control(True):
-            log.info("mouse control auto-enabled from config")
+    else:
+        # Normal or hidden: ControlWindow (Tk root) drives the mainloop.
+        window = ControlWindow(phone_url)
+        if START_HIDDEN:
+            window.root.withdraw()
+            phone_gui = None   # no extra windows in hidden mode
         else:
-            log.warning("mouse_control set but 'mouse' package missing")
+            # Normal mode: PhoneGuiWindow syncs in background, invisible to capture.
+            phone_gui = PhoneGuiWindow()
 
-    window.run()
+        threading.Thread(target=load_models, args=(window,), daemon=True).start()
+        if CONTROLLER.engine == "offline":
+            threading.Thread(target=warm_up_llm, daemon=True).start()
+
+        try:
+            import keyboard
+            keyboard.add_hotkey(HOTKEY_TOGGLE, CONTROLLER.toggle)
+            keyboard.add_hotkey(HOTKEY_QUIT,
+                                lambda: window.root.after(0, window.root.destroy))
+            keyboard.add_hotkey(HOTKEY_SHOW,
+                                lambda: window.root.after(0,
+                                                          window._toggle_visible))
+            log.info("hotkeys ready: %s / %s / %s", HOTKEY_TOGGLE,
+                     HOTKEY_QUIT, HOTKEY_SHOW)
+        except Exception:  # noqa: BLE001
+            log.exception("keyboard hotkeys unavailable")
+
+        KEYS.install()
+
+        if MOUSE_CONTROL_DEFAULT:
+            if CONTROLLER.set_mouse_control(True):
+                log.info("mouse control auto-enabled from config")
+            else:
+                log.warning("mouse_control set but 'mouse' package missing")
+
+        window.run()
 
     log.info("shutting down")
     LIVE.stop()
