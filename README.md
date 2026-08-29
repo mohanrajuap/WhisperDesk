@@ -1,4 +1,4 @@
-# Voice Answer — offline system-audio → local LLM
+# WhisperDesk — offline system-audio → local LLM
 
 > **New here? Read [GETTING_STARTED.md](GETTING_STARTED.md)** for a clean,
 > step-by-step install-and-use guide. This README is the full reference.
