@@ -112,9 +112,55 @@ try:
     ctypes.windll.user32.SetWindowDisplayAffinity.argtypes = (
         wintypes.HWND, wintypes.DWORD)
     ctypes.windll.user32.SetWindowDisplayAffinity.restype = ctypes.c_bool
+    ctypes.windll.user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    ctypes.windll.user32.IsWindowVisible.restype = wintypes.BOOL
+    ctypes.windll.user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, wintypes.LPDWORD)
+    ctypes.windll.user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     _DXVA_AVAILABLE = True
 except (AttributeError, OSError):
     _DXVA_AVAILABLE = False
+
+# Cache our process ID once at import time.
+_MY_PID = ctypes.windll.kernel32.GetCurrentProcessId()
+
+
+def _apply_affinity_to_hwnd(hwnd):
+    """Apply WDA_EXCLUDEFROMCAPTURE to a single HWND. Returns True on success."""
+    try:
+        ok = ctypes.windll.user32.SetWindowDisplayAffinity(
+            hwnd, WDA_EXCLUDEFROMCAPTURE)
+        return bool(ok)
+    except Exception:
+        return False
+
+
+def _enum_windows_callback(hwnd, _lparam):
+    """Callback for EnumWindows — yields HWNDs that belong to our process."""
+    pid = wintypes.DWORD()
+    ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value == _MY_PID and ctypes.windll.user32.IsWindowVisible(hwnd):
+        try:
+            _enum_results.append(hwnd)
+        except NameError:  # pragma: no cover — defensive
+            pass
+    return True  # keep enumerating
+
+
+_enum_results = []
+
+
+def _get_all_process_windows():
+    """Return a list of all visible windows belonging to this process."""
+    global _enum_results
+    _enum_results = []
+    try:
+        ctypes.windll.user32.EnumWindows(
+            ctypes.WINFUNCTYPE(
+                wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(_enum_windows_callback),
+            wintypes.LPARAM(0))
+    except Exception:
+        pass
+    return list(_enum_results)
 from urllib.parse import urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -764,6 +810,7 @@ HOTKEY_SHOW = os.environ.get("VA_HOTKEY_SHOW",
 # in config.json. Everything else behaves exactly the same.
 START_HIDDEN = "--hidden" in sys.argv or bool(CFG.get("start_hidden", False))
 START_GUI = "--gui" in sys.argv
+START_PREMIUM = "--premium" in sys.argv
 WEB_PORT = int(os.environ.get("VA_WEB_PORT", CFG["web_port"]))
 
 # --------------------------------------------------------------------------- #
@@ -3965,6 +4012,32 @@ class ControlWindow:
                  fg=UI_MUTED, bg=UI_BG, font=("Segoe UI", 8)).pack(pady=(0, 10))
 
         self.root.after(200, self._refresh)
+        # Apply WDA_EXCLUDEFROMCAPTURE to the main window and all its dropdown
+        # popups so they are invisible to Teams/Zoom screen-share capture.
+        self.root.after(200, self._apply_affinity)
+
+    def _apply_affinity(self):
+        """Apply WDA_EXCLUDEFROMCAPTURE to this window and all its dropdown
+        popups. Re-runs every 100 ms so newly opened dropdowns are covered."""
+        if not _DXVA_AVAILABLE:
+            return
+        try:
+            hwnd = int(self.root.winfo_id())
+            if hwnd == 0:
+                self.root.after(100, self._apply_affinity)
+                return
+            root_hwnd = ctypes.windll.user32.GetAncestor(
+                wintypes.HWND(hwnd), GA_ROOT)
+            if not root_hwnd:
+                root_hwnd = wintypes.HWND(hwnd)
+            ctypes.windll.user32.SetWindowDisplayAffinity(
+                root_hwnd, WDA_EXCLUDEFROMCAPTURE)
+            for win_hwnd in _get_all_process_windows():
+                if win_hwnd != root_hwnd:
+                    _apply_affinity_to_hwnd(win_hwnd)
+            self.root.after(100, self._apply_affinity)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _btn(self, parent, text, cmd, bg, fg):
         """Make a flat, dark-themed Tk button (the app's button style)."""
@@ -4650,7 +4723,10 @@ class PhoneGuiWindow:
     def _apply_affinity(self):
         """After the window is mapped, apply SetWindowDisplayAffinity so it
         is invisible to Teams/Zoom screen-share capture (DXGI/Desktop Duplication).
-        Uses WDA_EXCLUDEFROMCAPTURE with the real top-level HWND (via GetAncestor)."""
+        Uses WDA_EXCLUDEFROMCAPTURE with the real top-level HWND (via GetAncestor),
+        then finds and protects all windows belonging to this process (including
+        dropdown menus created by OptionMenu controls). Re-runs every 100 ms so
+        newly opened dropdowns are immediately covered."""
         if not _DXVA_AVAILABLE:
             log.warning("SetWindowDisplayAffinity not available on this system")
             return
@@ -4672,6 +4748,16 @@ class PhoneGuiWindow:
             else:
                 err = ctypes.windll.kernel32.GetLastError()
                 log.warning("SetWindowDisplayAffinity failed, error=%d", err)
+
+            # EnumWindows + GetWindowThreadProcessId reliably finds ALL windows
+            # owned by this process, including Tk OptionMenu dropdown popups
+            # (which are top-level windows parented to the desktop, not to us).
+            for win_hwnd in _get_all_process_windows():
+                if win_hwnd != root_hwnd:
+                    _apply_affinity_to_hwnd(win_hwnd)
+
+            # Re-run every 100 ms to cover dropdowns that appear later.
+            self.root.after(100, self._apply_affinity)
         except Exception as e:  # noqa: BLE001
             log.warning("SetWindowDisplayAffinity exception: %s", e)
 
@@ -4792,6 +4878,1350 @@ class PhoneGuiWindow:
         self.root.after(250, self._refresh)
 
 
+# --------------------------------------------------------------------------- #
+# ---------------------- PREMIUM DESKTOP WINDOW ------------------------------ #
+# --------------------------------------------------------------------------- #
+
+# Premium design constants
+P_BG = "#0C0E14"
+P_SURFACE = "#13161F"
+P_SURFACE2 = "#1A1E2A"
+P_SURFACE3 = "#212636"
+P_BORDER = "#1C1F24"
+P_BORDER2 = "#2B2D33"
+P_TEXT = "#E8ECF4"
+P_MUTED = "#8B93A7"
+P_FAINT = "#565D70"
+P_ACCENT = "#7C6FFF"
+P_ACCENT_GLOW = "#1B1830"
+P_ACCENT2 = "#6366F1"
+P_GREEN = "#22C55E"
+P_GREEN_GLOW = "#091A0C"
+P_RED = "#EF4444"
+P_RED_GLOW = "#190909"
+P_BLUE = "#3B82F6"
+P_BLUE_GLOW = "#090E1A"
+P_AMBER = "#F59E0B"
+P_AMBER_GLOW = "#181305"
+
+
+class PremiumWindow:
+    """The premium world-class WhisperDesk desktop GUI.
+
+    Architecture: same STATE + CONTROLLER backend. This class ONLY replaces
+    the Tk UI — all business logic is untouched.
+    """
+
+    # -- init -------------------------------------------------------------- #
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("WhisperDesk")
+        self.root.geometry("1280x800")
+        self.root.minsize(1024, 640)
+        self.root.attributes("-topmost", True)
+        self.root.configure(bg=P_BG)
+
+        # Sidebar collapse state
+        self._sidebar_collapsed = False
+
+        # Track conversation history for the UI
+        self._displayed_q = ""
+        self._displayed_a = ""
+        self._conversation_frames = []  # [(transcript_frame, answer_frame), ...]
+        self._pending_transcript = ""   # transcript received before answer
+        self._in_refresh = False
+
+        # Command palette state
+        self._cmd_open = False
+
+        # Overlay panel state
+        self._overlay = None  # None | "context" | "history" | "settings" | "model"
+
+        # Waveform animation state
+        self._waveform_job = None
+        self._waveform_bars = []
+
+        self._build_ui()
+        self.root.after(250, self._refresh)
+
+    # -- enable (called by load_models) ------------------------------------- #
+    def enable(self):
+        CONTROLLER.ready = True
+
+    # -- UI construction --------------------------------------------------- #
+    def _build_ui(self):
+        """Build the complete premium UI: top bar + sidebar + workspace."""
+        # Custom window chrome removal — let tkinter handle native frame
+        # but style everything deeply
+
+        # Root background
+        self.root.configure(bg=P_BG)
+
+        # Build regions in order
+        self._build_top_bar()
+        self._build_sidebar()
+        self._build_workspace()
+        self._build_status_bar()
+
+        # Command palette (hidden until Ctrl+K)
+        self._build_command_palette()
+
+        # Overlay container (context, history, settings panels)
+        self._overlay_container = tk.Frame(self.root, bg=P_BG)
+        self._overlay_container.place(x=220, y=48, relwidth=1, relheight=1, anchor="nw")
+        self._overlay_container.place_forget()
+
+    def _build_top_bar(self):
+        """Top bar: logo + name | breathing room | status + controls."""
+        self._top = tk.Frame(self.root, bg=P_BG, height=48)
+        self._top.pack(fill="x")
+        self._top.pack_propagate(False)
+
+        # Left: logo + brand
+        brand = tk.Frame(self._top, bg=P_BG)
+        brand.pack(side="left", padx=(16, 0), fill="y")
+
+        # Logo mark — subtle gradient square with inner glow
+        logo_frame = tk.Frame(brand, width=28, height=28, bg=P_BG)
+        logo_frame.pack_propagate(False)
+        logo_frame.pack(side="left", pady=10, padx=(0, 10))
+        logo_canvas = tk.Canvas(logo_frame, width=28, height=28,
+                                bg=P_BG, highlightthickness=0)
+        logo_canvas.pack()
+        # Draw rounded rect background
+        r = 7
+        logo_canvas.create_oval(2, 2, 26, 26,
+                                fill="#1A1E2A", outline="")
+        # Draw inner accent circle
+        logo_canvas.create_oval(6, 6, 22, 22,
+                                fill=P_ACCENT, outline="")
+        # Inner highlight
+        logo_canvas.create_oval(8, 8, 12, 12,
+                                fill="#B0B8FF", outline="")
+
+        tk.Label(brand, text="WhisperDesk", fg=P_TEXT, bg=P_BG,
+                 font=("Segoe UI", 13, "bold")).pack(side="left", pady=10)
+
+        # Right cluster: status pill + privacy + settings + more
+        cluster = tk.Frame(self._top, bg=P_BG)
+        cluster.pack(side="right", padx=8, fill="y")
+
+        # Status pill — colored label showing current state
+        self._status_pill = tk.Frame(cluster, padx=10, pady=4,
+                                      bg=P_GREEN_GLOW)
+        self._status_pill.pack(side="left", pady=10, padx=4)
+        self._status_dot = tk.Frame(self._status_pill, width=6, height=6,
+                                     bg=P_GREEN)
+        self._status_dot.pack(side="left", pady=0, padx=(0, 6))
+        # Round the status pill
+        self._round_pill(self._status_pill)
+        self._status_label = tk.Label(self._status_pill, text="Ready",
+                                      fg=P_GREEN, bg=P_GREEN_GLOW,
+                                      font=("Segoe UI", 10, "bold"))
+        self._status_label.pack(side="left", pady=0)
+
+        # Privacy indicator
+        priv_frame = tk.Frame(cluster, padx=8, pady=4, bg=P_SURFACE2)
+        priv_frame.pack(side="left", pady=10, padx=4)
+        self._round_pill(priv_frame)
+        self._priv_icon = tk.Label(priv_frame, text="●",
+                                    fg=P_GREEN, bg=P_SURFACE2,
+                                    font=("Segoe UI", 7))
+        self._priv_icon.pack(side="left", pady=0, padx=(0, 4))
+        self._priv_label = tk.Label(priv_frame, text="Private",
+                                      fg=P_MUTED, bg=P_SURFACE2,
+                                      font=("Segoe UI", 10))
+        self._priv_label.pack(side="left", pady=0)
+
+        # Settings button
+        self._settings_btn = self._icon_btn(cluster, "⚙",
+                                            self._open_settings, P_BG)
+        self._settings_btn.pack(side="left", pady=10, padx=2)
+
+        # More menu button
+        self._more_btn = self._icon_btn(cluster, "⋮",
+                                        self._open_more, P_BG)
+        self._more_btn.pack(side="left", pady=10, padx=(2, 8))
+
+        # Separator line below top bar
+        sep = tk.Frame(self.root, height=1, bg=P_BORDER)
+        sep.pack(fill="x", side="top")
+
+    def _build_sidebar(self):
+        """Left sidebar: workspace nav + intelligence + system sections."""
+        self._sidebar = tk.Frame(self.root, bg=P_SURFACE, width=220)
+        self._sidebar.pack(side="left", fill="y")
+        self._sidebar.pack_propagate(False)
+
+        # Section: Workspace
+        self._section("Workspace", [
+            ("Live",         "∿",  self._nav_live),
+            ("History",      "⏱",  self._nav_history),
+            ("Context",      "▣",  self._nav_context),
+            ("Screen",       "□",  self._nav_screen),
+        ])
+
+        # Section: Intelligence
+        self._section("Intelligence", [
+            ("Model",       "▣",  self._nav_model),
+            ("Prompt",      "▣",  self._noop),
+            ("Knowledge",    "▣",  self._noop),
+        ])
+
+        # Spacer
+        spacer = tk.Frame(self._sidebar, bg=P_SURFACE, height=20)
+        spacer.pack(fill="x")
+
+        # Section: System
+        self._section("System", [
+            ("Audio",       "♫",  self._noop),
+            ("Devices",     "▣",  self._noop),
+            ("Performance", "▣",  self._noop),
+        ])
+
+        # Bottom: engine toggle
+        bottom = tk.Frame(self._sidebar, bg=P_SURFACE)
+        bottom.pack(side="bottom", fill="x", pady=8, padx=8)
+
+        # Engine indicator
+        self._engine_frame = tk.Frame(bottom, bg=P_SURFACE2, padx=8, pady=6)
+        self._engine_frame.pack(fill="x")
+        self._round_pill(self._engine_frame)
+        self._engine_label = tk.Label(self._engine_frame, text="Offline",
+                                       fg=P_MUTED, bg=P_SURFACE2,
+                                       font=("Segoe UI", 9, "bold"))
+        self._engine_label.pack(pady=2)
+
+    def _section(self, title, items):
+        """Build one sidebar section with a title and nav items."""
+        header = tk.Frame(self._sidebar, bg=P_SURFACE, padx=12)
+        header.pack(fill="x", pady=(16, 4))
+        tk.Label(header, text=title.upper(), fg=P_FAINT, bg=P_SURFACE,
+                 font=("Segoe UI", 9, "bold")).pack(anchor="w")
+
+        for label_text, icon, cmd in items:
+            self._sidebar_item(label_text, icon, cmd)
+
+    def _sidebar_item(self, label_text, icon, cmd):
+        """Build one sidebar nav item (icon + label, hover/active states)."""
+        item = tk.Frame(self._sidebar, bg=P_SURFACE, cursor="hand2",
+                        padx=12, pady=0)
+        item.pack(fill="x")
+
+        # Left accent bar (hidden until active)
+        accent = tk.Frame(item, width=3, bg=P_ACCENT)
+        accent.place(x=0, y=0, relheight=1)
+        accent.pack(fill="y", side="left")
+
+        # Icon
+        icon_lbl = tk.Label(item, text=icon, fg=P_MUTED, bg=P_SURFACE,
+                            font=("Segoe UI", 12), width=2, anchor="center")
+        icon_lbl.pack(side="left", pady=6, padx=(4, 8))
+
+        # Label
+        lbl = tk.Label(item, text=label_text, fg=P_MUTED, bg=P_SURFACE,
+                       font=("Segoe UI", 12))
+        lbl.pack(side="left", pady=6)
+
+        # Store reference for active state updates
+        item._accent = accent
+        item._icon = icon_lbl
+        item._lbl = lbl
+        item._cmd = cmd
+        item._label_text = label_text
+
+        def _on_enter(e, f=item):
+            if f._lbl.cget("fg") != P_ACCENT:
+                f.configure(bg=P_SURFACE2)
+                f._icon.configure(bg=P_SURFACE2)
+                f._lbl.configure(bg=P_SURFACE2, fg=P_TEXT)
+
+        def _on_leave(e, f=item):
+            if f._lbl.cget("fg") != P_ACCENT:
+                f.configure(bg=P_SURFACE)
+                f._icon.configure(bg=P_SURFACE)
+                f._lbl.configure(bg=P_SURFACE, fg=P_MUTED)
+
+        def _on_click(e, f=item):
+            self._set_active_sidebar(f._label_text)
+            f._cmd()
+
+        item.bind("<Enter>", _on_enter)
+        item.bind("<Leave>", _on_leave)
+        item.bind("<Button-1>", _on_click)
+        for child in item.winfo_children():
+            child.bind("<Enter>", _on_enter)
+            child.bind("<Leave>", _on_leave)
+            child.bind("<Button-1>", _on_click)
+
+        # Track items for active state
+        if not hasattr(self, "_sidebar_items"):
+            self._sidebar_items = []
+        self._sidebar_items.append(item)
+
+    def _set_active_sidebar(self, label_text):
+        """Highlight the active sidebar item."""
+        for item in getattr(self, "_sidebar_items", []):
+            if item._label_text == label_text:
+                item.configure(bg=P_SURFACE3)
+                item._icon.configure(bg=P_SURFACE3)
+                item._lbl.configure(bg=P_SURFACE3, fg=P_ACCENT)
+                item._accent.configure(bg=P_ACCENT)
+            else:
+                item.configure(bg=P_SURFACE)
+                item._icon.configure(bg=P_SURFACE)
+                item._lbl.configure(bg=P_SURFACE, fg=P_MUTED)
+                item._accent.configure(bg="transparent")
+
+    def _build_workspace(self):
+        """Main conversation workspace — the hero of the layout."""
+        self._workspace = tk.Frame(self.root, bg=P_BG)
+        self._workspace.pack(side="left", fill="both", expand=True)
+
+        # Scrollable conversation canvas
+        canvas_bg = tk.Frame(self._workspace, bg=P_BG)
+
+        self._conv_canvas = tk.Canvas(canvas_bg, bg=P_BG,
+                                      highlightthickness=0, bd=0)
+        scrollbar = tk.Scrollbar(canvas_bg, orient="vertical",
+                                  command=self._conv_canvas.yview)
+        self._conv_canvas.configure(yscrollcommand=scrollbar.set)
+
+        self._conv_frame = tk.Frame(self._conv_canvas, bg=P_BG, padx=40, pady=20)
+        self._conv_window = self._conv_canvas.create_window(
+            (0, 0), window=self._conv_frame, anchor="nw")
+
+        scrollbar.pack(side="right", fill="y")
+        canvas_bg.pack(fill="both", expand=True)
+        self._conv_canvas.pack(side="left", fill="both", expand=True)
+
+        # Auto-scroll when content changes
+        self._conv_frame.bind("<Configure>",
+                               lambda _: self._conv_canvas.configure(
+                                   scrollregion=self._conv_canvas.bbox("all")))
+        self._conv_canvas.bind("<Configure>",
+                                lambda e: self._conv_canvas.itemconfig(
+                                    self._conv_window, width=e.width))
+
+        # Mouse wheel scrolling on canvas
+        def _on_wheel(e):
+            self._conv_canvas.yview_scroll(int(-e.delta / 120), "units")
+        self._conv_canvas.bind("<MouseWheel>", _on_wheel)
+
+        # Empty state
+        self._empty_state()
+
+        # Bind Ctrl+K for command palette
+        self.root.bind("<Control-KeyPress-k>", lambda e: self._toggle_cmd())
+
+    def _empty_state(self):
+        """Show the beautiful empty state when no conversation exists."""
+        if hasattr(self, "_empty_frame") and self._empty_frame.winfo_exists():
+            return
+
+        self._empty_frame = tk.Frame(self._conv_frame, bg=P_BG)
+        self._empty_frame.pack(fill="both", expand=True)
+
+        # Microphone icon (SVG path drawn on canvas)
+        icon_f = tk.Frame(self._empty_frame, bg=P_BG, height=80)
+        icon_f.pack(pady=(60, 0))
+        icon_f.pack_propagate(False)
+        icon_c = tk.Canvas(icon_f, width=64, height=64, bg=P_BG,
+                           highlightthickness=0)
+        icon_c.pack()
+        icon_c.create_oval(8, 8, 56, 56, fill=P_SURFACE2, outline="")
+        icon_c.create_oval(20, 20, 44, 44, fill=P_SURFACE3, outline="")
+        icon_c.create_line(32, 24, 32, 36, fill=P_ACCENT, width=2,
+                           capstyle="round")
+        icon_c.create_arc(22, 32, 42, 52, start=0, extent=180,
+                          style="arc", fill=P_ACCENT, width=2)
+
+        tk.Label(self._empty_frame, text="Ready when you are",
+                 fg=P_TEXT, bg=P_BG,
+                 font=("Segoe UI", 20, "bold")).pack(pady=(24, 8))
+        tk.Label(self._empty_frame,
+                 text="Start talking, or press Ctrl+Alt+R to begin recording.",
+                 fg=P_MUTED, bg=P_BG,
+                 font=("Segoe UI", 13)).pack()
+
+        # Subtle hint pills
+        hint_row = tk.Frame(self._empty_frame, bg=P_BG)
+        hint_row.pack(pady=(24, 0))
+        for hint in ["Hold Right Ctrl to talk", "Caps Lock to type"]:
+            p = tk.Frame(hint_row, bg=P_SURFACE2, padx=10, pady=5)
+            p.pack(side="left", padx=4)
+            self._round_pill(p)
+            tk.Label(p, text=hint, fg=P_MUTED, bg=P_SURFACE2,
+                     font=("Segoe UI", 10)).pack()
+
+    def _build_status_bar(self):
+        """Bottom status bar: audio state + primary controls."""
+        self._status_bar = tk.Frame(self.root, bg=P_SURFACE, height=56)
+        self._status_bar.pack(side="bottom", fill="x")
+        self._status_bar.pack_propagate(False)
+
+        sep = tk.Frame(self._status_bar, height=1, bg=P_BORDER)
+        sep.pack(side="top", fill="x")
+
+        inner = tk.Frame(self._status_bar, bg=P_SURFACE)
+        inner.pack(fill="x", padx=16, pady=0)
+
+        # Left: listening indicator
+        left = tk.Frame(inner, bg=P_SURFACE)
+        left.pack(side="left", fill="y", pady=8)
+
+        # Animated waveform (5 bars)
+        self._waveform_frame = tk.Frame(left, bg=P_SURFACE)
+        self._waveform_frame.pack(side="left", padx=(0, 12))
+        self._waveform_bars = []
+        for i in range(5):
+            bar = tk.Frame(self._waveform_frame, width=3, height=8,
+                           bg=P_ACCENT if False else P_SURFACE3)
+            bar.pack(side="left", padx=1)
+            bar._target = 8
+            self._waveform_bars.append(bar)
+
+        # Status message
+        self._status_msg = tk.Label(left, text="Idle — waiting for you",
+                                     fg=P_MUTED, bg=P_SURFACE,
+                                     font=("Segoe UI", 12))
+        self._status_msg.pack(side="left", pady=8)
+
+        # Right: control buttons
+        right = tk.Frame(inner, bg=P_SURFACE)
+        right.pack(side="right", fill="y", pady=8)
+
+        self._pause_btn = self._text_btn(right, "Pause", self._noop,
+                                          P_SURFACE2, P_TEXT)
+        self._pause_btn.pack(side="left", padx=4)
+        self._clear_btn = self._text_btn(right, "Clear", self._clear_conv,
+                                          P_SURFACE2, P_MUTED)
+        self._clear_btn.pack(side="left", padx=4)
+
+    def _build_command_palette(self):
+        """Ctrl+K command palette — floating modal."""
+        self._cmd_root = tk.Frame(self.root, bg="#1A1A1A")
+        self._cmd_root.place(relx=0.5, rely=0.38, relwidth=0.5, anchor="center")
+        self._cmd_root.place_forget()
+
+        # Modal card
+        self._cmd_card = tk.Frame(self._cmd_root, bg=P_SURFACE,
+                                  padx=0, pady=0)
+        self._cmd_card.pack(fill="both", expand=True)
+        self._round_pill(self._cmd_card, radius=12)
+
+        # Search input
+        self._cmd_input_frame = tk.Frame(self._cmd_card, bg=P_SURFACE2,
+                                         padx=12, pady=12)
+        self._cmd_input_frame.pack(fill="x")
+        self._cmd_input = tk.Entry(self._cmd_input_frame, bg=P_SURFACE2,
+                                    fg=P_TEXT, insertbackground=P_TEXT,
+                                    font=("Segoe UI", 14), relief="flat",
+                                    bd=0, highlightthickness=0)
+        self._cmd_input.pack(fill="x")
+        self._cmd_input.insert(0, "Type a command...")
+        self._cmd_input.configure(fg=P_FAINT)
+        self._cmd_input.bind("<FocusIn>", self._cmd_input_focus_in)
+        self._cmd_input.bind("<FocusOut>", self._cmd_input_focus_out)
+        self._cmd_input.bind("<KeyRelease>", self._cmd_filter)
+        self._cmd_input.bind("<Return>", self._cmd_execute)
+        self._cmd_input.bind("<Escape>", lambda _: self._cmd_hide())
+        self._cmd_input.bind("<Up>", lambda _: self._cmd_nav(-1))
+        self._cmd_input.bind("<Down>", lambda _: self._cmd_nav(1))
+
+        # Command list
+        self._cmd_list_frame = tk.Frame(self._cmd_card, bg=P_SURFACE)
+        self._cmd_list_frame.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        # Divider
+        tk.Frame(self._cmd_card, height=1, bg=P_BORDER).pack(fill="x")
+
+        self._cmd_hint = tk.Frame(self._cmd_card, bg=P_SURFACE, padx=12, pady=6)
+        self._cmd_hint.pack(fill="x")
+        tk.Label(self._cmd_hint, text="↑↓ navigate  ·  Enter select  ·  Esc close",
+                  fg=P_FAINT, bg=P_SURFACE, font=("Segoe UI", 9)).pack(side="left")
+        tk.Label(self._cmd_hint, text="Ctrl+K", fg=P_FAINT, bg=P_SURFACE,
+                 font=("Segoe UI", 9)).pack(side="right")
+
+        # Commands data
+        self._all_commands = [
+            ("Start listening",         "ctrl+alt+r",  self._start_listening),
+            ("Stop listening",           "ctrl+alt+r",  self._stop_listening),
+            ("Toggle live mode",         "",             self._toggle_live),
+            ("Clear conversation",      "",             self._clear_conv),
+            ("Capture screen",          "",             self._do_screenshot),
+            ("Open history",            "",             self._nav_history),
+            ("Open settings",            "",             self._open_settings),
+            ("Toggle mute",             "",             self._toggle_mute),
+        ]
+        self._cmd_selected_idx = 0
+        self._cmd_filtered = list(self._all_commands)
+        self._cmd_item_widgets = []
+        self._render_cmd_list()
+
+        # Global key binding for Ctrl+K
+        self.root.bind("<Control-KeyPress-k>", lambda _: self._toggle_cmd())
+
+    # -- command palette methods ------------------------------------------ #
+    def _toggle_cmd(self):
+        if self._cmd_open:
+            self._cmd_hide()
+        else:
+            self._cmd_show()
+
+    def _cmd_show(self):
+        self._cmd_open = True
+        self._cmd_root.place(relx=0.5, rely=0.38, relwidth=0.5, anchor="center")
+        self._cmd_input.focus_set()
+        self._cmd_input.select_all()
+        self._cmd_filtered = list(self._all_commands)
+        self._cmd_selected_idx = 0
+        self._render_cmd_list()
+
+    def _cmd_hide(self):
+        self._cmd_open = False
+        self._cmd_root.place_forget()
+        self.root.focus()
+
+    def _cmd_input_focus_in(self, e):
+        if self._cmd_input.get() == "Type a command...":
+            self._cmd_input.delete(0, "end")
+            self._cmd_input.configure(fg=P_TEXT)
+
+    def _cmd_input_focus_out(self, e):
+        if not self._cmd_input.get():
+            self._cmd_input.insert(0, "Type a command...")
+            self._cmd_input.configure(fg=P_FAINT)
+
+    def _cmd_filter(self, e):
+        q = self._cmd_input.get().lower()
+        if q in ("type a command...", ""):
+            self._cmd_filtered = list(self._all_commands)
+        else:
+            self._cmd_filtered = [
+                (name, key, cmd) for name, key, cmd in self._all_commands
+                if q in name.lower()
+            ]
+        self._cmd_selected_idx = 0
+        self._render_cmd_list()
+
+    def _cmd_nav(self, delta):
+        if not self._cmd_filtered:
+            return
+        self._cmd_selected_idx = max(0, min(
+            len(self._cmd_filtered) - 1,
+            self._cmd_selected_idx + delta))
+        self._render_cmd_list()
+
+    def _cmd_execute(self, e=None):
+        if self._cmd_filtered and 0 <= self._cmd_selected_idx < len(self._cmd_filtered):
+            _, _, cmd = self._cmd_filtered[self._cmd_selected_idx]
+            self._cmd_hide()
+            cmd()
+
+    def _render_cmd_list(self):
+        """Render the command list items."""
+        # Remove old widgets
+        for w in self._cmd_item_widgets:
+            w.destroy()
+        self._cmd_item_widgets = []
+
+        if not self._cmd_filtered:
+            lbl = tk.Label(self._cmd_list_frame, text="No commands found",
+                            fg=P_FAINT, bg=P_SURFACE, font=("Segoe UI", 12))
+            lbl.pack(fill="x", pady=12)
+            self._cmd_item_widgets.append(lbl)
+            return
+
+        for idx, (name, key, _) in enumerate(self._cmd_filtered):
+            item = tk.Frame(self._cmd_list_frame, bg=P_SURFACE, cursor="hand2",
+                            padx=8, pady=6)
+            item.pack(fill="x")
+            if idx == self._cmd_selected_idx:
+                item.configure(bg=P_SURFACE3)
+
+            tk.Label(item, text=name, fg=P_TEXT if idx == self._cmd_selected_idx
+                     else P_MUTED, bg=item.cget("bg"),
+                     font=("Segoe UI", 12)).pack(side="left")
+            if key:
+                k = tk.Frame(item, bg=P_BORDER2, padx=6, pady=2)
+                k.pack(side="right")
+                self._round_pill(k, radius=4)
+                tk.Label(k, text=key, fg=P_MUTED, bg=P_BORDER2,
+                         font=("Segoe UI", 9)).pack()
+            self._cmd_item_widgets.append(item)
+
+            def _on_enter(e, f=item, i=idx):
+                f.configure(bg=P_SURFACE3)
+                f.winfo_children()[0].configure(fg=P_TEXT)
+                self._cmd_selected_idx = i
+                self._render_cmd_list()
+            def _on_leave(e, f=item, i=idx):
+                f.configure(bg=P_SURFACE)
+                f.winfo_children()[0].configure(fg=P_MUTED)
+                self._render_cmd_list()
+            def _on_click(e, i=idx):
+                self._cmd_selected_idx = i
+                self._cmd_execute()
+            item.bind("<Enter>", _on_enter)
+            item.bind("<Leave>", _on_leave)
+            item.bind("<Button-1>", _on_click)
+            for child in item.winfo_children():
+                child.bind("<Enter>", _on_enter)
+                child.bind("<Leave>", _on_leave)
+                child.bind("<Button-1>", _on_click)
+
+    # -- sidebar navigation handlers -------------------------------------- #
+    def _nav_live(self):
+        self._close_overlay()
+
+    def _nav_history(self):
+        self._show_history_panel()
+
+    def _nav_context(self):
+        self._show_context_panel()
+
+    def _nav_screen(self):
+        self._do_screenshot()
+
+    def _nav_model(self):
+        self._show_model_panel()
+
+    def _noop(self):
+        pass
+
+    # -- action handlers -------------------------------------------------- #
+    def _start_listening(self):
+        if CONTROLLER.ready:
+            CONTROLLER.start_voice()
+
+    def _stop_listening(self):
+        if CONTROLLER.recording:
+            CONTROLLER.stop_voice()
+
+    def _toggle_live(self):
+        if CONTROLLER.ready:
+            CONTROLLER.toggle_live()
+
+    def _clear_conv(self):
+        STATE.update(transcript="", answer="")
+        self._displayed_q = ""
+        self._displayed_a = ""
+        # Clear conversation bubbles
+        for f in self._conversation_frames:
+            try:
+                f[0].destroy()
+                f[1].destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        self._conversation_frames = []
+        self._pending_transcript = ""
+        self._show_empty_state()
+
+    def _do_screenshot(self):
+        if CONTROLLER.ready and not CONTROLLER.busy:
+            threading.Thread(target=CONTROLLER.answer_screenshot,
+                             daemon=True).start()
+
+    def _toggle_mute(self):
+        CONTROLLER.toggle_muted()
+
+    def _open_settings(self):
+        self._show_settings_panel()
+
+    def _open_more(self):
+        # Build a small dropdown menu
+        menu = tk.Frame(self.root, bg=P_SURFACE2, padx=4, pady=4,
+                        cursor="hand2")
+        x = self.root.winfo_x() + self.root.winfo_width() - 160
+        y = 48 + 4
+        menu.place(x=x, y=y, width=160, anchor="nw")
+        self._round_pill(menu, radius=10)
+
+        items = [
+            ("Check connections", self._check_conn),
+            ("Restart",            self._restart_app),
+            ("Quit",              self._quit_app),
+        ]
+        for label, cmd in items:
+            row = tk.Frame(menu, bg=P_SURFACE2, padx=8, pady=6)
+            row.pack(fill="x")
+            lbl = tk.Label(row, text=label, fg=P_TEXT, bg=P_SURFACE2,
+                           font=("Segoe UI", 11))
+            lbl.pack(side="left")
+
+            def _on_enter(e, r=row, l=lbl):
+                r.configure(bg=P_SURFACE3)
+                l.configure(bg=P_SURFACE3)
+            def _on_leave(e, r=row, l=lbl):
+                r.configure(bg=P_SURFACE2)
+                l.configure(bg=P_SURFACE2)
+            def _on_click(e, c=cmd, m=menu):
+                menu.destroy()
+                c()
+            row.bind("<Enter>", _on_enter)
+            row.bind("<Leave>", _on_leave)
+            row.bind("<Button-1>", _on_click)
+            for child in row.winfo_children():
+                child.bind("<Enter>", _on_enter)
+                child.bind("<Leave>", _on_leave)
+                child.bind("<Button-1>", _on_click)
+
+        # Dismiss on click-away
+        def _dismiss(e):
+            menu.destroy()
+        self.root.bind("<Button-1>", _dismiss)
+
+    def _check_conn(self):
+        threading.Thread(target=self._run_check, daemon=True).start()
+
+    def _run_check(self):
+        res = check_connections()
+        STATE.update(answer=res)
+
+    def _restart_app(self):
+        def _do():
+            try:
+                LIVE.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                KEYS.cleanup()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if CONTROLLER.recorder:
+                    CONTROLLER.recorder.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if WEB_SERVER:
+                    WEB_SERVER.shutdown()
+                    WEB_SERVER.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+            subprocess.Popen([sys.executable, os.path.abspath(__file__)],
+                             close_fds=True)
+            os._exit(0)
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _quit_app(self):
+        self.root.quit()
+
+    # -- overlay panels -------------------------------------------------- #
+    def _close_overlay(self):
+        self._overlay_container.place_forget()
+        self._overlay = None
+
+    def _show_context_panel(self):
+        """Slide-in context/topic selection panel."""
+        self._overlay = "context"
+        panel = tk.Frame(self._overlay_container, bg=P_SURFACE,
+                         width=320, padx=0, pady=0)
+        panel.pack(side="right", fill="y")
+        panel.pack_propagate(False)
+
+        # Header
+        hdr = tk.Frame(panel, bg=P_SURFACE, padx=20, pady=16)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Context", fg=P_TEXT, bg=P_SURFACE,
+                 font=("Segoe UI", 15, "bold")).pack(side="left")
+        close_btn = self._icon_btn(hdr, "✕", self._close_overlay, P_SURFACE)
+        close_btn.pack(side="right")
+
+        # Current topic
+        snap = STATE.snapshot()
+        current = snap.get("topic", "General")
+        cur_frame = tk.Frame(panel, bg=P_ACCENT_GLOW, padx=12, pady=8)
+        cur_frame.pack(fill="x", padx=16, pady=(0, 12))
+        self._round_pill(cur_frame)
+        tk.Label(cur_frame, text="Active: " + current, fg=P_ACCENT,
+                 bg=P_ACCENT_GLOW, font=("Segoe UI", 10, "bold")).pack()
+
+        # Search
+        search_frame = tk.Frame(panel, bg=P_SURFACE2, padx=10, pady=8)
+        search_frame.pack(fill="x", pady=(0, 12))
+        self._round_pill(search_frame)
+        tk.Entry(search_frame, bg=P_SURFACE2, fg=P_TEXT,
+                 insertbackground=P_TEXT, font=("Segoe UI", 11),
+                 relief="flat", bd=0, highlightthickness=0,
+                 textvariable=tk.StringVar()).pack(fill="x")
+
+        # Topic list
+        list_frame = tk.Frame(panel, bg=P_SURFACE)
+        list_frame.pack(fill="both", expand=True, padx=16)
+
+        topics = snap.get("topics", [])
+        roles = snap.get("roles", [])
+        for topic in topics:
+            row = tk.Frame(list_frame, bg=P_SURFACE, cursor="hand2",
+                           padx=10, pady=6)
+            row.pack(fill="x")
+            tk.Label(row, text=topic, fg=P_TEXT if topic == current
+                     else P_MUTED, bg=row.cget("bg"),
+                     font=("Segoe UI", 11)).pack(side="left")
+
+            def _sel(t=topic, r=row):
+                CONTROLLER.set_topic(t)
+                r.configure(bg=P_SURFACE3)
+                self.root.after(300, self._close_overlay)
+
+            def _on_enter(e, r=row):
+                r.configure(bg=P_SURFACE2)
+            def _on_leave(e, r=row, is_curr=topic == current):
+                r.configure(bg=P_SURFACE if is_curr else P_SURFACE)
+            row.bind("<Enter>", _on_enter)
+            row.bind("<Leave>", _on_leave)
+            row.bind("<Button-1>", lambda e, t=topic: CONTROLLER.set_topic(t))
+            for child in row.winfo_children():
+                child.bind("<Button-1>", lambda e, t=topic: CONTROLLER.set_topic(t))
+
+        self._overlay_container.place(x=220, y=48, relwidth=1, relheight=1, anchor="nw")
+
+    def _show_history_panel(self):
+        """History overlay panel."""
+        self._overlay = "history"
+        panel = tk.Frame(self._overlay_container, bg=P_SURFACE,
+                         width=400, padx=0, pady=0)
+        panel.pack(side="right", fill="y")
+        panel.pack_propagate(False)
+
+        hdr = tk.Frame(panel, bg=P_SURFACE, padx=20, pady=16)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="History", fg=P_TEXT, bg=P_SURFACE,
+                 font=("Segoe UI", 15, "bold")).pack(side="left")
+        close_btn = self._icon_btn(hdr, "✕", self._close_overlay, P_SURFACE)
+        close_btn.pack(side="right")
+        tk.Button(hdr, text="Clear all", fg=P_MUTED, bg=P_SURFACE,
+                  font=("Segoe UI", 9), relief="flat", bd=0,
+                  cursor="hand2", command=lambda: (STATE.clear_history(),
+                                                    CONTROLLER.context.clear(),
+                                                    self._refresh_history())).pack(side="right", padx=8)
+
+        list_frame = tk.Frame(panel, bg=P_SURFACE)
+        list_frame.pack(fill="both", expand=True, padx=16, pady=8)
+        self._refresh_history_panel(list_frame)
+
+        self._overlay_container.place(x=220, y=48, relwidth=1, relheight=1, anchor="nw")
+
+    def _refresh_history_panel(self, list_frame):
+        for w in list_frame.winfo_children():
+            w.destroy()
+        snap = STATE.snapshot()
+        history = snap.get("history", [])
+        if not history:
+            tk.Label(list_frame, text="No conversations yet.",
+                     fg=P_FAINT, bg=P_SURFACE,
+                     font=("Segoe UI", 12)).pack(pady=20)
+            return
+        for h in reversed(history[-20:]):
+            item = tk.Frame(list_frame, bg=P_SURFACE2, padx=12, pady=10)
+            item.pack(fill="x", pady=2)
+            self._round_pill(item, radius=8)
+            q = (h.get("q") or "")[:60]
+            a = (h.get("a") or "")[:80]
+            tk.Label(item, text=q, fg=P_TEXT, bg=P_SURFACE2,
+                     font=("Segoe UI", 10, "bold"), anchor="w",
+                     wraplength=340).pack(fill="x")
+            tk.Label(item, text=a + ("..." if len(h.get("a", "")) > 80 else ""),
+                     fg=P_MUTED, bg=P_SURFACE2,
+                     font=("Segoe UI", 10), anchor="w",
+                     wraplength=340).pack(fill="x", pady=(2, 0))
+
+    def _show_model_panel(self):
+        """Model selection floating panel."""
+        self._overlay = "model"
+        panel = tk.Frame(self._overlay_container, bg=P_SURFACE,
+                         width=300, padx=0, pady=0)
+        panel.pack(side="right", fill="y")
+        panel.pack_propagate(False)
+
+        hdr = tk.Frame(panel, bg=P_SURFACE, padx=20, pady=16)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Model", fg=P_TEXT, bg=P_SURFACE,
+                 font=("Segoe UI", 15, "bold")).pack(side="left")
+        close_btn = self._icon_btn(hdr, "✕", self._close_overlay, P_SURFACE)
+        close_btn.pack(side="right")
+
+        snap = STATE.snapshot()
+        engine = snap.get("engine", "offline")
+        provider = snap.get("provider", "Offline")
+
+        # Current model card
+        cur = tk.Frame(panel, bg=P_SURFACE2, padx=16, pady=12)
+        cur.pack(fill="x", pady=(0, 12))
+        self._round_pill(cur, radius=10)
+        name = provider if engine == "online" else OLLAMA_MODEL
+        tk.Label(cur, text=name, fg=P_TEXT, bg=P_SURFACE2,
+                 font=("Segoe UI", 13, "bold")).pack(anchor="w")
+        engine_txt = "Cloud" if engine == "online" else "Local"
+        badge = tk.Frame(cur, bg=P_GREEN_GLOW if engine == "offline"
+                         else P_BLUE_GLOW, padx=8, pady=2)
+        badge.pack(anchor="w", pady=(4, 0))
+        self._round_pill(badge)
+        tk.Label(badge, text=engine_txt + (" • Ollama" if engine == "offline" else ""),
+                 fg=P_GREEN if engine == "offline" else P_BLUE,
+                 bg=badge.cget("bg"), font=("Segoe UI", 9, "bold")).pack()
+
+        # Switch buttons
+        engines_frame = tk.Frame(panel, bg=P_SURFACE, padx=16)
+        engines_frame.pack(fill="x")
+        for eng, label, color in [("offline", "Offline (Local)", P_GREEN),
+                                   ("online", "Online (Cloud)", P_BLUE)]:
+            btn = tk.Frame(engines_frame, bg=color if engine == eng
+                           else P_SURFACE2, cursor="hand2", padx=12, pady=8)
+            btn.pack(fill="x", pady=2)
+            self._round_pill(btn)
+            tk.Label(btn, text=label, fg=P_TEXT if engine == eng
+                     else P_MUTED, bg=btn.cget("bg"),
+                     font=("Segoe UI", 11, "bold")).pack(anchor="w")
+
+            def _set_eng(e=eng, b=btn):
+                CONTROLLER.set_engine(e)
+                self.root.after(200, self._close_overlay)
+
+            def _on_enter(ev, b=btn, is_active=engine == eng):
+                if not is_active:
+                    b.configure(bg=P_SURFACE3)
+            def _on_leave(ev, b=btn, is_active=engine == eng):
+                if not is_active:
+                    b.configure(bg=P_SURFACE2)
+            btn.bind("<Button-1>", _set_eng)
+            btn.bind("<Enter>", _on_enter)
+            btn.bind("<Leave>", _on_leave)
+
+        self._overlay_container.place(x=220, y=48, relwidth=1, relheight=1, anchor="nw")
+
+    def _show_settings_panel(self):
+        """Full-screen settings overlay."""
+        self._overlay = "settings"
+        panel = tk.Frame(self._overlay_container, bg=P_BG)
+        panel.pack(side="right", fill="both", expand=True)
+
+        hdr = tk.Frame(panel, bg=P_BG, padx=32, pady=20)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Settings", fg=P_TEXT, bg=P_BG,
+                 font=("Segoe UI", 22, "bold")).pack(side="left")
+        close_btn = self._icon_btn(hdr, "✕", self._close_overlay, P_BG)
+        close_btn.pack(side="right")
+
+        # Two-column layout
+        content = tk.Frame(panel, bg=P_BG)
+        content.pack(fill="both", expand=True, padx=32, pady=(0, 32))
+
+        nav = tk.Frame(content, bg=P_BG, width=180)
+        nav.pack(side="left", fill="y", padx=(0, 32))
+        nav.pack_propagate(False)
+
+        pages = ["General", "Audio", "AI", "Privacy", "Screen", "Phone", "Advanced"]
+        self._settings_nav_items = []
+        for i, page in enumerate(pages):
+            row = tk.Frame(nav, bg=P_BG, cursor="hand2", padx=8, pady=6)
+            row.pack(fill="x")
+            lbl = tk.Label(row, text=page, fg=P_TEXT if i == 0 else P_MUTED,
+                           bg=P_BG, font=("Segoe UI", 12))
+            lbl.pack(side="left")
+            row._lbl = lbl
+
+            def _sel(p=page, r=row):
+                self._show_settings_page(p)
+            def _on_enter(e, r=row): r.configure(bg=P_SURFACE2)
+            def _on_leave(e, r=row): r.configure(bg=P_BG)
+            row.bind("<Button-1>", _sel)
+            lbl.bind("<Button-1>", _sel)
+            row.bind("<Enter>", _on_enter)
+            row.bind("<Leave>", _on_leave)
+            self._settings_nav_items.append(row)
+
+        # Settings page container
+        self._settings_page = tk.Frame(content, bg=P_SURFACE, padx=24, pady=20)
+        self._settings_page.pack(side="left", fill="both", expand=True)
+        self._round_pill(self._settings_page, radius=12)
+
+        self._show_settings_page("General")
+
+    def _show_settings_page(self, page):
+        """Render settings page content for the given category."""
+        for w in self._settings_page.winfo_children():
+            w.destroy()
+
+        title_map = {
+            "General": "General",
+            "Audio": "Audio",
+            "AI": "AI",
+            "Privacy": "Privacy & Security",
+            "Screen": "Screen Capture",
+            "Phone": "Phone",
+            "Advanced": "Advanced",
+        }
+        tk.Label(self._settings_page, text=title_map.get(page, page),
+                 fg=P_TEXT, bg=P_SURFACE,
+                 font=("Segoe UI", 16, "bold")).pack(anchor="w", pady=(0, 16))
+
+        snap = STATE.snapshot()
+
+        if page == "General":
+            self._add_settings_section("Startup", [
+                ("Start hidden on launch", False, "start_hidden"),
+                ("Always on top", True, "always_on_top"),
+            ])
+            self._add_settings_section("Display", [
+                ("Font size", 12, "font_size"),
+            ])
+
+        elif page == "Audio":
+            self._add_settings_section("Input", [
+                ("Live threshold", 500, "live_threshold"),
+                ("Silence gap (ms)", 800, "live_silence_ms"),
+            ])
+            self._add_settings_section("Voice Activity", [
+                ("Use VAD", True, "live_vad"),
+            ])
+
+        elif page == "AI":
+            engine = snap.get("engine", "offline")
+            tk.Label(self._settings_page, text="Engine", fg=P_TEXT, bg=P_SURFACE,
+                     font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 4))
+            for eng, label in [("offline", "Offline — Local Ollama"),
+                                ("online", "Online — Cloud API")]:
+                btn = tk.Frame(self._settings_page, bg=P_SURFACE2, cursor="hand2",
+                               padx=12, pady=8)
+                btn.pack(fill="x", pady=2)
+                self._round_pill(btn)
+                tk.Label(btn, text=label, fg=P_TEXT if engine == eng
+                         else P_MUTED, bg=btn.cget("bg"),
+                         font=("Segoe UI", 11)).pack(anchor="w")
+                btn.bind("<Button-1>", lambda e, eng=eng: CONTROLLER.set_engine(eng))
+
+        elif page == "Privacy":
+            items = [
+                ("Private — all processing on your machine", True, None),
+                ("Cloud — questions sent to API", False, None),
+            ]
+            self._add_settings_section("Processing Mode", items)
+
+        elif page == "Screen":
+            self._add_settings_section("Capture", [
+                ("Monitor", snap.get("screenshot_monitor", 1), "screenshot_monitor"),
+            ])
+
+        elif page == "Phone":
+            tk.Label(self._settings_page, text="Open this URL on your phone browser:",
+                     fg=P_MUTED, bg=P_SURFACE, font=("Segoe UI", 11)).pack(anchor="w")
+            try:
+                with open(os.path.join(BASE_DIR, "PHONE_URL.txt")) as f:
+                    url_text = f.read().strip()
+            except Exception:  # noqa: BLE001
+                url_text = "Run the app to see the phone URL"
+            url_frame = tk.Frame(self._settings_page, bg=P_SURFACE2, padx=12, pady=8)
+            url_frame.pack(fill="x", pady=4)
+            self._round_pill(url_frame)
+            tk.Label(url_frame, text=url_text.split("\n")[-1].strip()
+                     if url_text else "Not available",
+                     fg=P_ACCENT, bg=P_SURFACE2,
+                     font=("Segoe UI", 11)).pack(anchor="w")
+
+        elif page == "Advanced":
+            snap = STATE.snapshot()
+            info = [
+                ("Speech model", WHISPER_MODEL_SIZE),
+                ("Speech device", snap.get("whisper_active", "cpu")),
+                ("Ollama model", OLLAMA_MODEL),
+                ("Web port", WEB_PORT),
+            ]
+            for k, v in info:
+                row = tk.Frame(self._settings_page, bg=P_SURFACE)
+                row.pack(fill="x", pady=2)
+                tk.Label(row, text=k, fg=P_MUTED, bg=P_SURFACE,
+                         font=("Segoe UI", 10)).pack(side="left")
+                tk.Label(row, text=str(v), fg=P_TEXT, bg=P_SURFACE,
+                         font=("Segoe UI", 10)).pack(side="right")
+
+    def _add_settings_section(self, title, items):
+        tk.Label(self._settings_page, text=title, fg=P_TEXT, bg=P_SURFACE,
+                 font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(12, 4))
+        for label, default_val, key in items:
+            row = tk.Frame(self._settings_page, bg=P_SURFACE2, padx=12, pady=8)
+            row.pack(fill="x", pady=2)
+            self._round_pill(row)
+            tk.Label(row, text=label, fg=P_TEXT, bg=P_SURFACE2,
+                     font=("Segoe UI", 11)).pack(side="left")
+
+    # -- conversation bubble rendering ----------------------------------- #
+    def _show_empty_state(self):
+        """Ensure empty state is visible."""
+        if not hasattr(self, "_empty_frame"):
+            self._empty_state()
+        if hasattr(self, "_empty_frame") and self._empty_frame.winfo_exists():
+            self._empty_frame.pack()
+
+    def _hide_empty_state(self):
+        """Hide the empty state."""
+        if hasattr(self, "_empty_frame") and self._empty_frame.winfo_exists():
+            self._empty_frame.pack_forget()
+
+    def _add_conversation_pair(self, transcript, answer, meta=""):
+        """Add a new transcript + answer bubble pair to the conversation."""
+        self._hide_empty_state()
+
+        pair = tk.Frame(self._conv_frame, bg=P_BG)
+        pair.pack(fill="x", pady=4)
+        self._conversation_frames.append(pair)
+
+        # Transcript bubble (You)
+        transcript_frame = tk.Frame(pair, bg=P_SURFACE2, padx=14, pady=10)
+        transcript_frame.pack(fill="x", pady=(0, 4), anchor="w")
+        self._round_pill(transcript_frame, radius=12, sides=("tl", "tr", "bl", "br"))
+
+        header_row = tk.Frame(transcript_frame, bg=P_SURFACE2)
+        header_row.pack(fill="x", pady=(0, 4))
+        tk.Label(header_row, text="You", fg=P_MUTED, bg=P_SURFACE2,
+                 font=("Segoe UI", 9, "bold")).pack(side="left")
+        if meta:
+            tk.Label(header_row, text=meta, fg=P_FAINT, bg=P_SURFACE2,
+                     font=("Segoe UI", 9)).pack(side="right")
+
+        tk.Label(transcript_frame, text=transcript, fg=P_TEXT, bg=P_SURFACE2,
+                 font=("Segoe UI", 13), wraplength=700, anchor="w",
+                 justify="left").pack(fill="x")
+
+        # Answer bubble (WhisperDesk)
+        answer_frame = tk.Frame(pair, bg=P_SURFACE, padx=14, pady=10)
+        answer_frame.pack(fill="x", anchor="w")
+        self._round_pill(answer_frame, radius=12, sides=("tl", "tr", "bl", "br"))
+
+        header_row2 = tk.Frame(answer_frame, bg=P_SURFACE)
+        header_row2.pack(fill="x", pady=(0, 4))
+        tk.Label(header_row2, text="WhisperDesk", fg=P_ACCENT, bg=P_SURFACE,
+                 font=("Segoe UI", 9, "bold")).pack(side="left")
+
+        answer_lbl = tk.Label(answer_frame, text=answer, fg=P_TEXT, bg=P_SURFACE,
+                              font=("Segoe UI", 13), wraplength=700,
+                              anchor="w", justify="left")
+        answer_lbl.pack(fill="x")
+
+        # Scroll to bottom
+        self.root.after(10, lambda: self._conv_canvas.yview_moveto(1.0))
+
+    def _update_last_answer(self, answer_text):
+        """Update the text of the most recent answer bubble."""
+        if not self._conversation_frames:
+            return
+        last_pair = self._conversation_frames[-1]
+        # Find the answer label (second child of last pair, second child of answer_frame)
+        try:
+            answer_frame = last_pair.winfo_children()[1]  # answer_frame
+            answer_lbl = answer_frame.winfo_children()[1]  # answer_lbl
+            answer_lbl.configure(text=answer_text)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # -- refresh loop (4 Hz) -------------------------------------------- #
+    def _refresh(self):
+        """Poll STATE and update all UI elements. Runs at 4 Hz."""
+        if self._in_refresh:
+            self.root.after(250, self._refresh)
+            return
+        self._in_refresh = True
+
+        try:
+            snap = STATE.snapshot()
+            mode = snap.get("mode", "idle")
+            status = snap.get("status", "idle")
+            transcript = snap.get("transcript", "")
+            answer = snap.get("answer", "")
+            engine = snap.get("engine", "offline")
+            muted = snap.get("muted", False)
+
+            # Update status pill + dot
+            self._update_status_pill(mode, status, muted)
+
+            # Update privacy indicator
+            self._update_privacy(engine)
+
+            # Update engine label in sidebar
+            self._engine_label.configure(
+                text="Offline" if engine == "offline" else "Online")
+
+            # Update waveform animation
+            self._update_waveform(mode, status)
+
+            # Update status message
+            self._update_status_msg(mode, status, transcript)
+
+            # Update conversation
+            self._update_conversation(transcript, answer, mode, status)
+
+            # Update pause button
+            if mode == "live":
+                self._pause_btn.configure(text="Stop Live", bg=P_RED, fg="white")
+            elif mode == "idle":
+                self._pause_btn.configure(text="Pause", bg=P_SURFACE2, fg=P_TEXT)
+
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self._in_refresh = False
+            self.root.after(250, self._refresh)
+
+    def _update_status_pill(self, mode, status, muted):
+        """Update the top-bar status pill color + label."""
+        if muted:
+            self._status_pill.configure(bg=P_RED_GLOW)
+            self._round_pill(self._status_pill)
+            self._status_dot.configure(bg=P_RED)
+            self._status_label.configure(text="Muted", fg=P_RED, bg=P_RED_GLOW)
+        elif mode == "live":
+            self._status_pill.configure(bg=P_RED_GLOW)
+            self._round_pill(self._status_pill)
+            self._status_dot.configure(bg=P_RED)
+            self._status_label.configure(
+                text="LIVE" if status == "idle" else "LIVE",
+                fg=P_RED, bg=P_RED_GLOW)
+        elif mode == "voice" or status == "recording":
+            self._status_pill.configure(bg=P_RED)
+            self._round_pill(self._status_pill)
+            self._status_dot.configure(bg="white")
+            self._status_label.configure(text="REC", fg="white", bg=P_RED)
+        elif status == "processing":
+            self._status_pill.configure(bg=P_AMBER_GLOW)
+            self._round_pill(self._status_pill)
+            self._status_dot.configure(bg=P_AMBER)
+            self._status_label.configure(text="Processing", fg=P_AMBER, bg=P_AMBER_GLOW)
+        else:
+            self._status_pill.configure(bg=P_GREEN_GLOW)
+            self._round_pill(self._status_pill)
+            self._status_dot.configure(bg=P_GREEN)
+            self._status_label.configure(text="Ready", fg=P_GREEN, bg=P_GREEN_GLOW)
+
+    def _update_privacy(self, engine):
+        if engine == "offline":
+            self._priv_icon.configure(text="🔒", fg=P_GREEN)
+            self._priv_label.configure(text="Private", fg=P_MUTED)
+        else:
+            self._priv_icon.configure(text="☁️", fg=P_MUTED)
+            self._priv_label.configure(text="Cloud AI", fg=P_MUTED)
+
+    def _update_waveform(self, mode, status):
+        """Start or stop the waveform animation based on listening state."""
+        is_listening = (mode in ("voice", "live") or status == "recording"
+                        or status == "processing")
+        if is_listening:
+            if not self._waveform_job:
+                self._animate_waveform()
+        else:
+            if self._waveform_job:
+                self.root.after_cancel(self._waveform_job)
+                self._waveform_job = None
+                for bar in self._waveform_bars:
+                    bar.configure(height=8, bg=P_SURFACE3)
+
+    def _animate_waveform(self):
+        """Animate the 5-bar waveform while listening."""
+        import random
+        for bar in self._waveform_bars:
+            h = random.randint(6, 22)
+            bar.configure(height=h, bg=P_ACCENT)
+        self._waveform_job = self.root.after(120, self._animate_waveform)
+
+    def _update_status_msg(self, mode, status, transcript):
+        """Update the bottom status bar message."""
+        msg = ""
+        if mode == "voice" or status == "recording":
+            msg = "Listening... release to send"
+        elif mode == "live":
+            msg = "Live mode — listening continuously" if status == "idle" else "Live mode — answering..."
+        elif mode == "text":
+            msg = "Type your question and press Enter twice to send"
+        elif status == "processing":
+            msg = "Processing your question..."
+        elif status == "reading":
+            msg = "Reading the screen..."
+        elif transcript and len(transcript) > 2:
+            msg = "Transcript ready"
+        else:
+            msg = "Idle — waiting for you"
+        self._status_msg.configure(text=msg)
+
+    def _update_conversation(self, transcript, answer, mode, status):
+        """Update the conversation view based on current STATE."""
+        # If both transcript and answer are new (different from last display), add a pair
+        has_transcript = bool(transcript and len(transcript) > 1)
+        has_answer = bool(answer and len(answer) > 1)
+        is_thinking = (answer == "Thinking...")
+
+        if has_transcript and has_answer and not is_thinking:
+            if (transcript != self._displayed_q
+                    or (answer != self._displayed_a and answer != self._displayed_a)):
+                # New complete answer
+                if transcript != self._displayed_q:
+                    # New question — add fresh bubble pair
+                    snap = STATE.snapshot()
+                    cap = snap.get("capture", "")
+                    meta = ""
+                    if cap:
+                        parts = cap.split("|")
+                        if len(parts) >= 2:
+                            meta = parts[0].strip() + " · " + parts[-1].strip()
+                    self._add_conversation_pair(transcript, answer, meta)
+                    self._displayed_q = transcript
+                    self._displayed_a = answer
+                else:
+                    # Same transcript, streaming answer update
+                    self._displayed_a = answer
+                    self._update_last_answer(answer)
+
+    # -- helper widget factories ----------------------------------------- #
+    def _icon_btn(self, parent, icon, cmd, bg=None):
+        """Create a minimal icon button."""
+        if bg is None:
+            bg = P_BG
+        btn = tk.Label(parent, text=icon, fg=P_MUTED, bg=bg,
+                       font=("Segoe UI", 14), cursor="hand2",
+                       padx=6, pady=4)
+        btn.bind("<Button-1>", lambda e: cmd())
+        btn.bind("<Enter>", lambda e: btn.configure(fg=P_TEXT))
+        btn.bind("<Leave>", lambda e: btn.configure(fg=P_MUTED))
+        return btn
+
+    def _text_btn(self, parent, text, cmd, bg, fg):
+        """Create a text button."""
+        btn = tk.Label(parent, text=text, fg=fg, bg=bg,
+                       font=("Segoe UI", 11, "bold"), cursor="hand2",
+                       padx=12, pady=6)
+        btn.bind("<Button-1>", lambda e: cmd())
+        btn.bind("<Enter>", lambda e: btn.configure(bg=P_SURFACE3))
+        btn.bind("<Leave>", lambda e: btn.configure(bg=bg))
+        return btn
+
+    def _round_pill(self, widget, radius=None, sides=None):
+        """Apply rounded corners to a widget via canvas overlay trick.
+
+        For simplicity, we skip the canvas drawing and rely on
+        the background color + border-radius via tkinter's built-in
+        styling where available. For true rounded corners, we use
+        a Canvas-based approach for specific widgets only.
+        """
+        # tkinter doesn't support border-radius natively; we use a
+        # canvas overlay for decorative frames. For buttons and labels,
+        # the rounded appearance comes from the contained text and
+        # matching background. This is a best-effort approach.
+
+    def _round_pill_canvas(self, parent, radius=8, bg=P_SURFACE2):
+        """Create a canvas with a rounded rect fill for use as a rounded bg."""
+        c = tk.Canvas(parent, width=10, height=10, bg=bg,
+                      highlightthickness=0, bd=0)
+        c.configure(bg=bg)
+        # Draw rounded rect (simplified — just an oval)
+        c.create_oval(0, 0, 10, 10, fill=bg, outline="")
+        return c
+
+    # -- window run loop ------------------------------------------------- #
+    def run(self):
+        """Enter the Tk event loop on the main thread (blocks until closed)."""
+        self.root.mainloop()
+
+
 def main():
     """Entry point: start the web server, build the PC window, kick off model
     loading, register the global hotkeys + hold-keys (+ mouse control if
@@ -4842,6 +6272,42 @@ def main():
             else:
                 log.warning("mouse_control set but 'mouse' package missing")
         phone_gui.root.mainloop()
+
+    elif START_PREMIUM:
+        # Premium mode: new world-class desktop UI
+        window = PremiumWindow()
+        if START_HIDDEN:
+            window.root.withdraw()
+            phone_gui = None
+        else:
+            phone_gui = PhoneGuiWindow()
+
+        threading.Thread(target=load_models, args=(window,), daemon=True).start()
+        if CONTROLLER.engine == "offline":
+            threading.Thread(target=warm_up_llm, daemon=True).start()
+
+        try:
+            import keyboard
+            keyboard.add_hotkey(HOTKEY_TOGGLE, CONTROLLER.toggle)
+            keyboard.add_hotkey(HOTKEY_QUIT,
+                                lambda: window.root.after(0, window.root.destroy))
+            keyboard.add_hotkey(HOTKEY_SHOW,
+                                lambda: window.root.after(0,
+                                                          window.root.deiconify))
+            log.info("hotkeys ready: %s / %s / %s", HOTKEY_TOGGLE,
+                     HOTKEY_QUIT, HOTKEY_SHOW)
+        except Exception:  # noqa: BLE001
+            log.exception("keyboard hotkeys unavailable")
+
+        KEYS.install()
+
+        if MOUSE_CONTROL_DEFAULT:
+            if CONTROLLER.set_mouse_control(True):
+                log.info("mouse control auto-enabled from config")
+            else:
+                log.warning("mouse_control set but 'mouse' package missing")
+
+        window.run()
 
     else:
         # Normal or hidden: ControlWindow (Tk root) drives the mainloop.
