@@ -134,11 +134,35 @@ def _apply_affinity_to_hwnd(hwnd):
         return False
 
 
+# Windows constants for walking the window tree
+_GW_CHILD = 5
+_GW_HWNDNEXT = 2
+
+
+def _apply_affinity_to_tree(parent_hwnd):
+    """Recursively apply WDA_EXCLUDEFROMCAPTURE to a window and all its
+    descendants (children, grandchildren, ...). Tk OptionMenu dropdown popups
+    are often direct children of the root window and need explicit coverage."""
+    try:
+        _apply_affinity_to_hwnd(parent_hwnd)
+    except Exception:
+        pass
+    try:
+        child = ctypes.windll.user32.GetWindow(parent_hwnd, _GW_CHILD)
+        while child:
+            _apply_affinity_to_tree(child)
+            child = ctypes.windll.user32.GetWindow(child, _GW_HWNDNEXT)
+    except Exception:
+        pass
+
+
 def _enum_windows_callback(hwnd, _lparam):
-    """Callback for EnumWindows — yields HWNDs that belong to our process."""
+    """Callback for EnumWindows — yields ALL HWNDs (visible or not) that
+    belong to our process. We check IsWindowVisible separately so dropdown
+    popups that exist but aren't shown yet are still included."""
     pid = wintypes.DWORD()
     ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    if pid.value == _MY_PID and ctypes.windll.user32.IsWindowVisible(hwnd):
+    if pid.value == _MY_PID:
         try:
             _enum_results.append(hwnd)
         except NameError:  # pragma: no cover — defensive
@@ -150,7 +174,8 @@ _enum_results = []
 
 
 def _get_all_process_windows():
-    """Return a list of all visible windows belonging to this process."""
+    """Return ALL windows (visible or invisible) belonging to this process,
+    so newly-created dropdown popups are caught even before they are shown."""
     global _enum_results
     _enum_results = []
     try:
@@ -4045,7 +4070,7 @@ class ControlWindow:
                          font=("Segoe UI", 10, "bold"),
                          bg=bg, fg=fg, activebackground=bg, activeforeground=fg,
                          relief="flat", bd=0, highlightthickness=0,
-                         disabledforeground=UI_MUTED, cursor="hand2",
+                         disabledforeground=UI_MUTED, cursor="arrow",
                          padx=8, pady=9)
 
     def _opt_row(self, label, var, names, cmd):
@@ -4059,7 +4084,7 @@ class ControlWindow:
         om.config(bg=UI_SURFACE, fg=UI_TEXT, activebackground=UI_SURFACE,
                   activeforeground=UI_TEXT, relief="flat", bd=0,
                   highlightthickness=0, font=("Segoe UI", 9), anchor="w",
-                  cursor="hand2", indicatoron=True)
+                  cursor="arrow", indicatoron=True)
         om["menu"].config(bg=UI_SURFACE, fg=UI_TEXT, activebackground=UI_ACCENT,
                           activeforeground="white", bd=0)
         om.pack(side="left", fill="x", expand=True)
@@ -4073,6 +4098,21 @@ class ControlWindow:
             menu.add_command(
                 label=t, command=lambda v=t: (self.topic_var.set(v),
                                               CONTROLLER.set_topic(v)))
+        # Immediately re-apply affinity so any new popup HWND is protected
+        # without waiting for the next _apply_affinity poll cycle.
+        try:
+            hwnd = int(self.root.winfo_id())
+            if hwnd:
+                root_hwnd = ctypes.windll.user32.GetAncestor(
+                    wintypes.HWND(hwnd), GA_ROOT) or wintypes.HWND(hwnd)
+                ctypes.windll.user32.SetWindowDisplayAffinity(
+                    root_hwnd, WDA_EXCLUDEFROMCAPTURE)
+                _apply_affinity_to_tree(root_hwnd)
+                for wh in _get_all_process_windows():
+                    if wh != root_hwnd:
+                        _apply_affinity_to_hwnd(wh)
+        except Exception:  # noqa: BLE001
+            pass
 
     def enable(self):
         """Called by load_models() once models are ready -> unlock the UI."""
@@ -4499,10 +4539,10 @@ class PhoneGuiWindow:
         self.font_size = [20]
         tk.Button(ans_head, text="A-", command=self._font_minus,
                   bg=UI_SURFACE, fg=UI_TEXT, relief="flat", bd=0,
-                  cursor="hand2", font=("Segoe UI", 8)).pack(side="right")
+                  cursor="arrow", font=("Segoe UI", 8)).pack(side="right")
         tk.Button(ans_head, text="A+", command=self._font_plus,
                   bg=UI_SURFACE, fg=UI_TEXT, relief="flat", bd=0,
-                  cursor="hand2", font=("Segoe UI", 8)).pack(side="right")
+                  cursor="arrow", font=("Segoe UI", 8)).pack(side="right")
         # Scrollable text widget for the answer (replaces Label).
         ans_scroll = tk.Scrollbar(ans_frame)
         ans_scroll.pack(side="right", fill="y")
@@ -4534,7 +4574,7 @@ class PhoneGuiWindow:
                  font=("Segoe UI", 9, "bold")).pack(side="left")
         tk.Button(hist_head, text="Clear", command=self._clear_history,
                   bg=UI_BG, fg=UI_MUTED, relief="flat", bd=0,
-                  cursor="hand2", font=("Segoe UI", 8)).pack(side="right")
+                  cursor="arrow", font=("Segoe UI", 8)).pack(side="right")
         self.history_list = tk.Text(self.root, height=4, bg=UI_SURFACE,
                                     fg=UI_MUTED, font=("Segoe UI", 8),
                                     relief="flat", highlightthickness=0)
@@ -4551,7 +4591,7 @@ class PhoneGuiWindow:
                          font=("Segoe UI", 9, "bold"),
                          bg=bg, fg=fg, activebackground=bg, activeforeground=fg,
                          relief="flat", bd=0, highlightthickness=0,
-                         disabledforeground=UI_MUTED, cursor="hand2",
+                         disabledforeground=UI_MUTED, cursor="arrow",
                          padx=6, pady=7)
 
     def _opt_row(self, parent, label, var, names, cmd):
@@ -4563,7 +4603,7 @@ class PhoneGuiWindow:
         om.config(bg=UI_SURFACE, fg=UI_TEXT, activebackground=UI_SURFACE,
                   activeforeground=UI_TEXT, relief="flat", bd=0,
                   highlightthickness=0, font=("Segoe UI", 9), anchor="w",
-                  cursor="hand2", indicatoron=True)
+                  cursor="arrow", indicatoron=True)
         om["menu"].config(bg=UI_SURFACE, fg=UI_TEXT,
                           activebackground=UI_ACCENT, activeforeground="white",
                           bd=0)
@@ -4571,12 +4611,39 @@ class PhoneGuiWindow:
         return om
 
     def _rebuild_topic_menu(self, topics):
+        # Close any open dropdown popups first so they don't linger
+        # and get captured while the menu is being rebuilt.
+        try:
+            self.root.update_idletasks()   # flush pending display operations
+            for widget in self.root.pack_slaves() + self.root.place_slaves():
+                if isinstance(widget, tk.OptionMenu):
+                    widget["menu"].unpost()
+        except Exception:  # noqa: BLE001
+            pass
+
         menu = self.topic_om["menu"]
         menu.delete(0, "end")
         for t in topics:
             menu.add_command(
                 label=t, command=lambda v=t: (self.topic_var.set(v),
                                               CONTROLLER.set_topic(v)))
+
+        # Flush the display and immediately re-apply affinity so any popup
+        # HWND created during rebuild is protected without a timing gap.
+        try:
+            self.root.update_idletasks()
+            hwnd = int(self.root.winfo_id())
+            if hwnd:
+                root_hwnd = ctypes.windll.user32.GetAncestor(
+                    wintypes.HWND(hwnd), GA_ROOT) or wintypes.HWND(hwnd)
+                ctypes.windll.user32.SetWindowDisplayAffinity(
+                    root_hwnd, WDA_EXCLUDEFROMCAPTURE)
+                _apply_affinity_to_tree(root_hwnd)
+                for wh in _get_all_process_windows():
+                    if wh != root_hwnd:
+                        _apply_affinity_to_hwnd(wh)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _set_whisper(self, label):
         inv = {"Auto": "auto", "GPU": "cuda", "CPU": "cpu"}
@@ -4721,12 +4788,14 @@ class PhoneGuiWindow:
             self._wheel_accum = accum
 
     def _apply_affinity(self):
-        """After the window is mapped, apply SetWindowDisplayAffinity so it
+        """After the window is mapped, apply WDA_EXCLUDEFROMCAPTURE so it
         is invisible to Teams/Zoom screen-share capture (DXGI/Desktop Duplication).
         Uses WDA_EXCLUDEFROMCAPTURE with the real top-level HWND (via GetAncestor),
-        then finds and protects all windows belonging to this process (including
-        dropdown menus created by OptionMenu controls). Re-runs every 100 ms so
-        newly opened dropdowns are immediately covered."""
+        then walks the entire window tree (root + all descendants) and applies
+        affinity to every HWND. Re-runs every 100 ms so newly opened dropdowns
+        are immediately covered. Walking the tree (not just EnumWindows) is
+        needed because Tk OptionMenu dropdown popups are children of the root
+        that don't always appear in a top-level EnumWindows scan."""
         if not _DXVA_AVAILABLE:
             log.warning("SetWindowDisplayAffinity not available on this system")
             return
@@ -4749,9 +4818,16 @@ class PhoneGuiWindow:
                 err = ctypes.windll.kernel32.GetLastError()
                 log.warning("SetWindowDisplayAffinity failed, error=%d", err)
 
-            # EnumWindows + GetWindowThreadProcessId reliably finds ALL windows
-            # owned by this process, including Tk OptionMenu dropdown popups
-            # (which are top-level windows parented to the desktop, not to us).
+            # Walk the root window's entire child tree and apply affinity to
+            # every HWND. This catches Tk OptionMenu popups that are children
+            # of the root (via GW_CHILD) and may not appear in a process-wide
+            # EnumWindows scan as top-level windows.
+            GW_CHILD = 5
+            GW_HWNDNEXT = 2
+            _apply_affinity_to_tree(root_hwnd)
+
+            # Fallback: also hit all process windows (visible or not) in case
+            # any popups are top-level desktop windows not children of root.
             for win_hwnd in _get_all_process_windows():
                 if win_hwnd != root_hwnd:
                     _apply_affinity_to_hwnd(win_hwnd)
@@ -5104,7 +5180,7 @@ class PremiumWindow:
 
     def _sidebar_item(self, label_text, icon, cmd):
         """Build one sidebar nav item (icon + label, hover/active states)."""
-        item = tk.Frame(self._sidebar, bg=P_SURFACE, cursor="hand2",
+        item = tk.Frame(self._sidebar, bg=P_SURFACE, cursor="arrow",
                         padx=12, pady=0)
         item.pack(fill="x")
 
@@ -5434,7 +5510,7 @@ class PremiumWindow:
             return
 
         for idx, (name, key, _) in enumerate(self._cmd_filtered):
-            item = tk.Frame(self._cmd_list_frame, bg=P_SURFACE, cursor="hand2",
+            item = tk.Frame(self._cmd_list_frame, bg=P_SURFACE, cursor="arrow",
                             padx=8, pady=6)
             item.pack(fill="x")
             if idx == self._cmd_selected_idx:
@@ -5532,7 +5608,7 @@ class PremiumWindow:
     def _open_more(self):
         # Build a small dropdown menu
         menu = tk.Frame(self.root, bg=P_SURFACE2, padx=4, pady=4,
-                        cursor="hand2")
+                        cursor="arrow")
         x = self.root.winfo_x() + self.root.winfo_width() - 160
         y = 48 + 4
         menu.place(x=x, y=y, width=160, anchor="nw")
@@ -5654,7 +5730,7 @@ class PremiumWindow:
         topics = snap.get("topics", [])
         roles = snap.get("roles", [])
         for topic in topics:
-            row = tk.Frame(list_frame, bg=P_SURFACE, cursor="hand2",
+            row = tk.Frame(list_frame, bg=P_SURFACE, cursor="arrow",
                            padx=10, pady=6)
             row.pack(fill="x")
             tk.Label(row, text=topic, fg=P_TEXT if topic == current
@@ -5694,7 +5770,7 @@ class PremiumWindow:
         close_btn.pack(side="right")
         tk.Button(hdr, text="Clear all", fg=P_MUTED, bg=P_SURFACE,
                   font=("Segoe UI", 9), relief="flat", bd=0,
-                  cursor="hand2", command=lambda: (STATE.clear_history(),
+                  cursor="arrow", command=lambda: (STATE.clear_history(),
                                                     CONTROLLER.context.clear(),
                                                     self._refresh_history())).pack(side="right", padx=8)
 
@@ -5769,7 +5845,7 @@ class PremiumWindow:
         for eng, label, color in [("offline", "Offline (Local)", P_GREEN),
                                    ("online", "Online (Cloud)", P_BLUE)]:
             btn = tk.Frame(engines_frame, bg=color if engine == eng
-                           else P_SURFACE2, cursor="hand2", padx=12, pady=8)
+                           else P_SURFACE2, cursor="arrow", padx=12, pady=8)
             btn.pack(fill="x", pady=2)
             self._round_pill(btn)
             tk.Label(btn, text=label, fg=P_TEXT if engine == eng
@@ -5816,7 +5892,7 @@ class PremiumWindow:
         pages = ["General", "Audio", "AI", "Privacy", "Screen", "Phone", "Advanced"]
         self._settings_nav_items = []
         for i, page in enumerate(pages):
-            row = tk.Frame(nav, bg=P_BG, cursor="hand2", padx=8, pady=6)
+            row = tk.Frame(nav, bg=P_BG, cursor="arrow", padx=8, pady=6)
             row.pack(fill="x")
             lbl = tk.Label(row, text=page, fg=P_TEXT if i == 0 else P_MUTED,
                            bg=P_BG, font=("Segoe UI", 12))
@@ -5884,7 +5960,7 @@ class PremiumWindow:
                      font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 4))
             for eng, label in [("offline", "Offline — Local Ollama"),
                                 ("online", "Online — Cloud API")]:
-                btn = tk.Frame(self._settings_page, bg=P_SURFACE2, cursor="hand2",
+                btn = tk.Frame(self._settings_page, bg=P_SURFACE2, cursor="arrow",
                                padx=12, pady=8)
                 btn.pack(fill="x", pady=2)
                 self._round_pill(btn)
@@ -6177,7 +6253,7 @@ class PremiumWindow:
         if bg is None:
             bg = P_BG
         btn = tk.Label(parent, text=icon, fg=P_MUTED, bg=bg,
-                       font=("Segoe UI", 14), cursor="hand2",
+                       font=("Segoe UI", 14), cursor="arrow",
                        padx=6, pady=4)
         btn.bind("<Button-1>", lambda e: cmd())
         btn.bind("<Enter>", lambda e: btn.configure(fg=P_TEXT))
@@ -6187,7 +6263,7 @@ class PremiumWindow:
     def _text_btn(self, parent, text, cmd, bg, fg):
         """Create a text button."""
         btn = tk.Label(parent, text=text, fg=fg, bg=bg,
-                       font=("Segoe UI", 11, "bold"), cursor="hand2",
+                       font=("Segoe UI", 11, "bold"), cursor="arrow",
                        padx=12, pady=6)
         btn.bind("<Button-1>", lambda e: cmd())
         btn.bind("<Enter>", lambda e: btn.configure(bg=P_SURFACE3))
