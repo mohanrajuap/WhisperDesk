@@ -512,6 +512,32 @@ $env:VA_WHISPER_MODEL="small"; $env:VA_OLLAMA_MODEL="qwen2.5:3b"; python voice_a
   that you've pulled the model (`ollama list` to check).
 - **Slow?** Use `VA_WHISPER_MODEL=tiny` and/or `VA_OLLAMA_MODEL=llama3.2:1b`.
 
+## Known issues
+
+### Dropdown menus briefly flash on screen-share (Teams/Zoom)
+
+The hidden-from-capture GUI's **main window** is excluded from screen-share
+via `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` and stays invisible to
+capture. But the **dropdown menus** (Role / Topic / Mode / Engine / Model /
+Speech / Screen) do not use the main window — Tk opens each one as a separate
+**native Windows popup** (window classes `#32768` for the menu and `SysShadow`
+for its drop shadow) that is created fresh every time you click a dropdown.
+Those popups are born with no capture exclusion and are hidden by the app's
+affinity watcher within a few milliseconds of opening — so on a shared screen
+you may see the dropdown list **flash briefly** in the meeting before it
+disappears.
+
+The popups *are* hidden from capture (verified with DXGI Desktop Duplication),
+so the leak is only a few ms per open — but it is visible enough to notice.
+It affects the PC GUI in **normal** and **GUI** launch modes.
+
+**Workarounds:**
+- Change the setting from the **phone page** instead of the PC dropdowns.
+- Use the PC GUI only when you are **not** sharing your screen.
+
+**Status:** not yet fully fixed (a WinEvent hook reduces the flash to a few ms
+but does not eliminate it).
+
 ## Making it multi-platform later
 
 The capture layer is the only Windows-specific piece. For macOS you'd swap

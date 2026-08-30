@@ -186,6 +186,74 @@ def _get_all_process_windows():
     except Exception:
         pass
     return list(_enum_results)
+
+
+# --------------------------------------------------------------------------- #
+# WinEvent hook: hide Tk OptionMenu popups from capture the instant they appear
+# --------------------------------------------------------------------------- #
+# Tk's dropdown popups are NATIVE top-level windows (classes "#32768" for the
+# popup menu and "SysShadow" for its drop shadow) that are created fresh on
+# every open. The 100ms _apply_affinity poll hides them, but that leaves up to
+# 100ms of exposure per open — visible to Teams/Zoom screen share. This hook
+# catches the popup at EVENT_OBJECT_CREATE/SHOW and applies WDA_EXCLUDEFROMCAPTURE
+# within a few ms (the WINEVENT_OUTOFCONTEXT callback thread latency), cutting
+# the exposure by ~25x to an imperceptible flash. The 100ms poll stays as a
+# backstop. (INCONTEXT, which would be synchronous, is deliberately avoided —
+# it risks re-entrancy deadlocks inside the hook.)
+_POPUP_CLASSES = ("#32768", "SysShadow", "MenuWindowClass",
+                  "EmbeddedMenuWindowClass")
+_EVENT_OBJECT_CREATE = 0x8000
+_EVENT_OBJECT_SHOW = 0x8002
+_WINEVENT_OUTOFCONTEXT = 0
+_win_event_hook = None          # keep the hook handle alive
+_win_event_callback = None      # keep the callback object alive (GC guard)
+
+
+def _on_popup_window_event(_hook, event, hwnd, id_object, _id_child,
+                           _id_thread, _dwms):
+    """Apply WDA_EXCLUDEFROMCAPTURE to a native Tk popup window the moment it
+    is created/shown. Runs on the hook's background thread; SetWindowDisplayAffinity
+    is just a user32 call and is safe from any thread. We only react to top-level
+    window objects (id_object == 0), and the hook is registered for our process."""
+    if not hwnd or id_object != 0:
+        return
+    if event not in (_EVENT_OBJECT_CREATE, _EVENT_OBJECT_SHOW):
+        return
+    try:
+        buf = ctypes.create_unicode_buffer(64)
+        ctypes.windll.user32.GetClassNameW(
+            wintypes.HWND(hwnd), buf, len(buf))
+        if buf.value in _POPUP_CLASSES:
+            ctypes.windll.user32.SetWindowDisplayAffinity(
+                wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _install_win_event_affinity_hook():
+    """Register a process-wide WinEvent hook so every Tk dropdown popup is
+    hidden from screen-share capture at the moment it opens. Safe to call once;
+    returns True if installed, False otherwise."""
+    global _win_event_hook, _win_event_callback
+    if _win_event_hook or not _DXVA_AVAILABLE:
+        return bool(_win_event_hook)
+    try:
+        _win_event_callback = ctypes.WINFUNCTYPE(
+            None, ctypes.c_void_p, wintypes.DWORD, wintypes.HWND,
+            wintypes.LONG, wintypes.LONG, wintypes.DWORD, wintypes.DWORD)(
+                _on_popup_window_event)
+        _win_event_hook = ctypes.windll.user32.SetWinEventHook(
+            _EVENT_OBJECT_CREATE, _EVENT_OBJECT_SHOW, None,
+            _win_event_callback, _MY_PID, 0, _WINEVENT_OUTOFCONTEXT)
+        if _win_event_hook:
+            log.info("WinEvent popup-affinity hook installed")
+            return True
+        _win_event_callback = None
+    except Exception as e:  # noqa: BLE001
+        log.warning("WinEvent affinity hook failed: %s", e)
+    return False
+
+
 from urllib.parse import urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -4400,11 +4468,16 @@ class PhoneGuiWindow:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("Voice Answer")
-        self.root.geometry("420x600")
+        # Non-resizable so the OS never swaps the cursor to the resize/drag
+        # ("length") pointer when hovering the window. Resizing is done with
+        # the four custom corner grips below (drag them) — the cursor stays a
+        # plain arrow. Move the window by dragging the title bar.
+        self.root.geometry("500x740")
+        self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
         # Hide from taskbar (WS_EX_TOOLWINDOW on Windows).
         self.root.attributes("-toolwindow", True)
-        self.root.configure(bg=UI_BG)
+        self.root.configure(bg=UI_BG, cursor="arrow")
 
         # Apply WDA_NONE after the window is mapped so it's invisible to capture.
         self.root.after(200, self._apply_affinity)
@@ -4497,8 +4570,8 @@ class PhoneGuiWindow:
         tk.Entry(askbar, textvariable=self.ask_var,
                  font=("Segoe UI", 10), bg=UI_SURFACE, fg=UI_TEXT,
                  insertbackground=UI_TEXT, relief="flat",
-                 highlightthickness=0).pack(side="left", fill="x", expand=True,
-                                            padx=(0, 4))
+                 highlightthickness=0, cursor="arrow").pack(
+                     side="left", fill="x", expand=True, padx=(0, 4))
         self._btn(askbar, "Ask",
                   lambda: self._do_ask(False), UI_ACCENT, "white").pack(
                       side="left", padx=(0, 2))
@@ -4550,7 +4623,8 @@ class PhoneGuiWindow:
                                   bg=UI_SURFACE, fg=UI_TEXT,
                                   font=("Segoe UI", self.font_size[0]),
                                   relief="flat", highlightthickness=0,
-                                  state="disabled", yscrollcommand=ans_scroll.set)
+                                  state="disabled", yscrollcommand=ans_scroll.set,
+                                  cursor="arrow")
         self.answer_txt.pack(side="left", fill="both", expand=True, pady=(2, 0))
         ans_scroll.config(command=self.answer_txt.yview)
         self.answer_txt.tag_configure("muted", foreground=UI_MUTED)
@@ -4577,10 +4651,67 @@ class PhoneGuiWindow:
                   cursor="arrow", font=("Segoe UI", 8)).pack(side="right")
         self.history_list = tk.Text(self.root, height=4, bg=UI_SURFACE,
                                     fg=UI_MUTED, font=("Segoe UI", 8),
-                                    relief="flat", highlightthickness=0)
+                                    relief="flat", highlightthickness=0,
+                                    cursor="arrow")
         self.history_list.pack(fill="x", padx=12, pady=(0, 8))
 
+        # ---- custom resize grips at the four corners ---- #
+        # The window is non-resizable so the OS never swaps the cursor to the
+        # resize/drag pointer. Instead, these four corner grips are dragged to
+        # resize — they are ordinary widgets, so the cursor stays a plain arrow.
+        self._grip = None  # active drag state
+        self._MIN_W, self._MIN_H = 420, 560
+        self._grips = []
+        for corner, cfg in (("nw", {"x": 0, "y": 0, "anchor": "nw"}),
+                            ("ne", {"relx": 1.0, "y": 0, "anchor": "ne"}),
+                            ("sw", {"x": 0, "rely": 1.0, "anchor": "sw"}),
+                            ("se", {"relx": 1.0, "rely": 1.0, "anchor": "se"})):
+            grip = tk.Frame(self.root, width=14, height=14, bg=UI_SURFACE,
+                            highlightthickness=1, highlightbackground=UI_MUTED,
+                            cursor="arrow")
+            grip.place(cfg)
+            grip.bind("<Button-1>", lambda e, c=corner: self._grip_press(e, c))
+            grip.bind("<B1-Motion>", self._grip_drag)
+            self._grips.append(grip)
+
         self.root.after(250, self._refresh)
+
+    def _grip_press(self, event, corner):
+        """Start a resize drag from one of the four corner grips."""
+        self._grip = {
+            "corner": corner,
+            "sx": event.x_root,
+            "sy": event.y_root,
+            "w": self.root.winfo_width(),
+            "h": self.root.winfo_height(),
+            "x": self.root.winfo_x(),
+            "y": self.root.winfo_y(),
+        }
+
+    def _grip_drag(self, event):
+        """Resize the window while a corner grip is dragged. Only the corner
+        being pulled changes size/position; the opposite corner stays put."""
+        g = self._grip
+        if not g:
+            return
+        dx = event.x_root - g["sx"]
+        dy = event.y_root - g["sy"]
+        w, h = g["w"], g["h"]
+        x, y = g["x"], g["y"]
+        if g["corner"] in ("se", "ne"):
+            w = max(self._MIN_W, g["w"] + dx)
+        else:
+            w = max(self._MIN_W, g["w"] - dx)
+            x = g["x"] + (g["w"] - w)
+        if g["corner"] in ("se", "sw"):
+            h = max(self._MIN_H, g["h"] + dy)
+        else:
+            h = max(self._MIN_H, g["h"] - dy)
+            y = g["y"] + (g["h"] - h)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        # Let the WM apply the new geometry before the next press reads
+        # winfo_width/height, so drags from a different corner see fresh values.
+        self.root.update_idletasks()
 
     def enable(self):
         """Called by load_models() once models are ready — unlock the UI."""
@@ -6303,6 +6434,10 @@ def main():
     loading, register the global hotkeys + hold-keys (+ mouse control if
     configured), then run the Tk event loop. On exit, tear everything down."""
     log.info("starting up")
+    # Process-wide: hide every Tk dropdown popup from screen-share capture at
+    # the instant it opens (native #32768/SysShadow windows the 100ms poll
+    # would otherwise leave exposed for up to one cycle).
+    _install_win_event_affinity_hook()
     try:
         phone_url = start_web_server()
     except Exception as e:  # noqa: BLE001
