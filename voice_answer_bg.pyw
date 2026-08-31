@@ -286,6 +286,11 @@ _log_handler.setFormatter(
     logging.Formatter("%(asctime)s  %(levelname)s  %(message)s"))
 logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
 log = logging.getLogger("voice_answer")
+# Explicit level so this logger keeps logging regardless of the root logger's
+# level. Inheriting from root (level NOTSET) silently silences all INFO app
+# logs if anything raises root's level (e.g. pytest's log capture, another
+# library) - including the LOG_REQUESTS audit trail.
+log.setLevel(logging.INFO)
 
 try:
     import pyaudiowpatch as pyaudio
@@ -3993,6 +3998,206 @@ UI_RED = "#ef4444"
 UI_AMBER = "#f59e0b"
 
 
+# --------------------------------------------------------------------------- #
+# HiddenDropdown: a dropdown whose popup is our own Toplevel with
+# WDA_EXCLUDEFROMCAPTURE applied BEFORE it is shown. Tk's tk.OptionMenu opens
+# dropdowns as native Win32 popups (#32768/SysShadow) born without capture
+# exclusion; the WinEvent hook can only hide them a few ms after they appear,
+# which flashes in Teams/Zoom screen-share. A Toplevel we create ourselves can
+# be given affinity while withdrawn, so it is never composed without exclusion —
+# zero exposure by construction.
+_ALL_DROPDOWNS = []
+
+
+def _close_all_dropdown_popups():
+    """Close any open HiddenDropdown popup (used when a menu is rebuilt)."""
+    for dd in list(_ALL_DROPDOWNS):
+        try:
+            dd.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class HiddenDropdown(tk.Frame):
+    """Dark dropdown control replacing tk.OptionMenu. Shows the current value in
+    a button; clicking opens a dark Toplevel popup that is hidden from
+    screen-share capture because WDA_EXCLUDEFROMCAPTURE is applied before it is
+    first shown."""
+
+    _MAX_VISIBLE = 10    # beyond this many options the popup becomes scrollable
+    _ROW_H = 28          # approx pixel height of one option row
+
+    def __init__(self, parent, variable, values, command=None):
+        super().__init__(parent, bg=UI_BG)
+        self._variable = variable
+        self._command = command
+        self._popup = None
+        self._values = list(values)
+        self._btn = tk.Button(
+            self, text="", font=("Segoe UI", 9),
+            bg=UI_SURFACE, fg=UI_TEXT, activebackground=UI_SURFACE,
+            activeforeground=UI_TEXT, relief="flat", bd=0,
+            highlightthickness=0, anchor="w", cursor="arrow",
+            padx=8, pady=4, command=self._toggle)
+        self._btn.pack(side="left", fill="x", expand=True)
+        _ALL_DROPDOWNS.append(self)
+        self._sync()
+        try:
+            variable.trace_add("write", lambda *_: self._sync())
+        except Exception:  # noqa: BLE001
+            pass
+
+    # -- public API --------------------------------------------------------- #
+    def set_options(self, values):
+        """Replace the option list; close any open popup first."""
+        self.close()
+        self._values = list(values)
+        if self._values and self._variable.get() not in self._values:
+            self._variable.set(self._values[0])
+        self._sync()
+
+    def close(self):
+        """Destroy the popup if it is open."""
+        if self._popup is not None:
+            popup, self._popup = self._popup, None
+            try:
+                popup.grab_release()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                popup.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # -- internals ---------------------------------------------------------- #
+    def _sync(self):
+        self._btn.config(text="{}  ▾".format(self._variable.get()))
+
+    def _toggle(self):
+        if self._popup is not None:
+            self.close()
+        else:
+            self._open()
+
+    def _open(self):
+        if not self._values:
+            return
+        _close_all_dropdown_popups()   # only one popup open at a time
+        top = self.winfo_toplevel()
+        popup = tk.Toplevel(top)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.config(bg=UI_SURFACE)
+        # The main window (ControlWindow/PhoneGuiWindow) is always-on-top; a
+        # normal Toplevel would open BEHIND it and be invisible/unclickable.
+        try:
+            popup.transient(top)
+            popup.attributes("-topmost", True)
+        except Exception:  # noqa: BLE001
+            pass
+        self._popup = popup
+
+        # --- build the option list (scrollable beyond _MAX_VISIBLE) ---------
+        many = len(self._values) > self._MAX_VISIBLE
+        scroll = canvas = None
+        if many:
+            scroll = tk.Scrollbar(popup, orient="vertical",
+                                  bg=UI_SURFACE, troughcolor=UI_SURFACE,
+                                  highlightthickness=0)
+            canvas = tk.Canvas(popup, bg=UI_SURFACE, bd=0,
+                               highlightthickness=0, width=240,
+                               yscrollcommand=scroll.set)
+            scroll.config(command=canvas.yview)
+            canvas.pack(side="left", fill="both", expand=True)
+            scroll.pack(side="right", fill="y")
+            body = tk.Frame(canvas, bg=UI_SURFACE)
+            body_win = canvas.create_window((0, 0), window=body, anchor="nw")
+        else:
+            body = tk.Frame(popup, bg=UI_SURFACE)
+            body.pack(fill="both", expand=True)
+            body_win = None
+
+        current = self._variable.get()
+        for v in self._values:
+            is_cur = (v == current)
+            b = tk.Button(
+                body, text=v, font=("Segoe UI", 9),
+                bg=UI_ACCENT if is_cur else UI_SURFACE,
+                fg="white" if is_cur else UI_TEXT,
+                activebackground=UI_ACCENT, activeforeground="white",
+                relief="flat", bd=0, highlightthickness=0, anchor="w",
+                cursor="arrow", padx=12, pady=4,
+                command=lambda v=v: self._select(v))
+            b.pack(fill="x")
+
+        # --- size and position (below the trigger; flip up if it overflows) --
+        popup.update_idletasks()
+        width = max(body.winfo_reqwidth() + 10, self._btn.winfo_width(), 200)
+        height = (min(self._MAX_VISIBLE, len(self._values)) * self._ROW_H
+                  + 12 if many else body.winfo_reqheight() + 12)
+        x = self._btn.winfo_rootx()
+        y = self._btn.winfo_rooty() + self._btn.winfo_height()
+        sw, sh = popup.winfo_screenwidth(), popup.winfo_screenheight()
+        if y + height > sh - 8:
+            y = max(8, self._btn.winfo_rooty() - height)
+        if x + width > sw - 8:
+            x = sw - width - 8
+        popup.geometry("{}x{}+{}+{}".format(width, height, x, y))
+
+        # --- hide from capture BEFORE the popup is shown ---------------------
+        try:
+            hwnd = int(popup.winfo_id())
+            root_hwnd = ctypes.windll.user32.GetAncestor(
+                wintypes.HWND(hwnd), GA_ROOT) or wintypes.HWND(hwnd)
+            _apply_affinity_to_hwnd(root_hwnd)
+        except Exception:  # noqa: BLE001
+            pass
+
+        if many:
+            canvas.config(scrollregion=canvas.bbox("all"))
+            canvas.itemconfig(body_win, width=width - 12)
+
+        popup.deiconify()
+        popup.lift()
+        try:
+            popup.grab_set()
+        except Exception:  # noqa: BLE001
+            pass
+        popup.focus_force()
+        popup.update_idletasks()
+
+        popup.bind("<Escape>", lambda _e: self.close())
+        popup.bind("<Button-1>", self._on_popup_click)
+        if many:
+            canvas.bind("<MouseWheel>",
+                        lambda e: canvas.yview_scroll(-int(e.delta / 120),
+                                                      "units"))
+
+    def _on_popup_click(self, event):
+        """Grab sends outside clicks here too — close if the click was outside
+        the popup. Clicks inside fall through to the option buttons."""
+        popup = self._popup
+        if popup is None or not popup.winfo_exists():
+            return
+        try:
+            px, py = popup.winfo_rootx(), popup.winfo_rooty()
+            pw, ph = popup.winfo_width(), popup.winfo_height()
+        except Exception:  # noqa: BLE001
+            return
+        if not (px <= event.x_root < px + pw
+                and py <= event.y_root < py + ph):
+            self.close()
+
+    def _select(self, value):
+        self._variable.set(value)
+        if self._command is not None:
+            try:
+                self._command(value)
+            except Exception:  # noqa: BLE001
+                pass
+        self.close()
+
+
 class ControlWindow:
     """The always-on-top Tk window on the PC. Builds the dark-themed controls
     (dropdowns + buttons), then _refresh() polls STATE ~4x/s to keep the labels,
@@ -4142,30 +4347,20 @@ class ControlWindow:
                          padx=8, pady=9)
 
     def _opt_row(self, label, var, names, cmd):
-        """Build one 'Label + dropdown' settings row and return its OptionMenu
+        """Build one 'Label + dropdown' settings row and return the dropdown
         (so the Topic menu can be rebuilt later when the role changes)."""
         row = tk.Frame(self.root, bg=UI_BG)
         row.pack(fill="x", padx=16, pady=2)
         tk.Label(row, text=label, width=6, anchor="w", fg=UI_MUTED, bg=UI_BG,
                  font=("Segoe UI", 9)).pack(side="left")
-        om = tk.OptionMenu(row, var, *names, command=cmd)
-        om.config(bg=UI_SURFACE, fg=UI_TEXT, activebackground=UI_SURFACE,
-                  activeforeground=UI_TEXT, relief="flat", bd=0,
-                  highlightthickness=0, font=("Segoe UI", 9), anchor="w",
-                  cursor="arrow", indicatoron=True)
-        om["menu"].config(bg=UI_SURFACE, fg=UI_TEXT, activebackground=UI_ACCENT,
-                          activeforeground="white", bd=0)
-        om.pack(side="left", fill="x", expand=True)
-        return om
+        dd = HiddenDropdown(row, var, names, cmd)
+        dd.pack(side="left", fill="x", expand=True)
+        return dd
 
     def _rebuild_topic_menu(self, topics):
         """Repopulate the Topic dropdown when the role changes its list."""
-        menu = self.topic_om["menu"]
-        menu.delete(0, "end")
-        for t in topics:
-            menu.add_command(
-                label=t, command=lambda v=t: (self.topic_var.set(v),
-                                              CONTROLLER.set_topic(v)))
+        _close_all_dropdown_popups()
+        self.topic_om.set_options(topics)
         # Immediately re-apply affinity so any new popup HWND is protected
         # without waiting for the next _apply_affinity poll cycle.
         try:
@@ -4730,34 +4925,15 @@ class PhoneGuiWindow:
         row.pack(fill="x", pady=2)
         tk.Label(row, text=label, width=7, anchor="w", fg=UI_MUTED, bg=UI_BG,
                  font=("Segoe UI", 9)).pack(side="left")
-        om = tk.OptionMenu(row, var, *names, command=cmd)
-        om.config(bg=UI_SURFACE, fg=UI_TEXT, activebackground=UI_SURFACE,
-                  activeforeground=UI_TEXT, relief="flat", bd=0,
-                  highlightthickness=0, font=("Segoe UI", 9), anchor="w",
-                  cursor="arrow", indicatoron=True)
-        om["menu"].config(bg=UI_SURFACE, fg=UI_TEXT,
-                          activebackground=UI_ACCENT, activeforeground="white",
-                          bd=0)
-        om.pack(side="left", fill="x", expand=True)
-        return om
+        dd = HiddenDropdown(row, var, names, cmd)
+        dd.pack(side="left", fill="x", expand=True)
+        return dd
 
     def _rebuild_topic_menu(self, topics):
         # Close any open dropdown popups first so they don't linger
         # and get captured while the menu is being rebuilt.
-        try:
-            self.root.update_idletasks()   # flush pending display operations
-            for widget in self.root.pack_slaves() + self.root.place_slaves():
-                if isinstance(widget, tk.OptionMenu):
-                    widget["menu"].unpost()
-        except Exception:  # noqa: BLE001
-            pass
-
-        menu = self.topic_om["menu"]
-        menu.delete(0, "end")
-        for t in topics:
-            menu.add_command(
-                label=t, command=lambda v=t: (self.topic_var.set(v),
-                                              CONTROLLER.set_topic(v)))
+        _close_all_dropdown_popups()
+        self.topic_om.set_options(topics)
 
         # Flush the display and immediately re-apply affinity so any popup
         # HWND created during rebuild is protected without a timing gap.
@@ -4944,7 +5120,9 @@ class PhoneGuiWindow:
             ok = ctypes.windll.user32.SetWindowDisplayAffinity(
                 root_hwnd, WDA_EXCLUDEFROMCAPTURE)
             if ok:
-                log.info("SetWindowDisplayAffinity applied (hwnd=%s)", root_hwnd)
+                # Steady-state 100ms poll — debug, not info, or the log fills
+                # with ~1 MB/hour of repeated "applied" lines.
+                log.debug("SetWindowDisplayAffinity applied (hwnd=%s)", root_hwnd)
             else:
                 err = ctypes.windll.kernel32.GetLastError()
                 log.warning("SetWindowDisplayAffinity failed, error=%d", err)
