@@ -901,6 +901,10 @@ VOICE_KEY = os.environ.get("VA_VOICE_KEY", CFG["voice_key"])
 TEXT_KEY = os.environ.get("VA_TEXT_KEY", CFG["text_key"])
 HOLD_SECONDS = float(os.environ.get("VA_HOLD_SECONDS", CFG["hold_seconds"]))
 ENTERS_TO_SEND = max(1, int(CFG["enters_to_send"]))
+# Two quick presses of the voice key (Right Ctrl) within this window focus the
+# ask/text bar instead of arming the hold-to-record timer - a keyboard route
+# into typing when clicking the bar is awkward. Single taps stay inert.
+VOICE_DOUBLE_TAP_S = 0.5
 
 HOTKEY_TOGGLE = os.environ.get("VA_HOTKEY", CFG["hotkey_toggle"])
 HOTKEY_QUIT = os.environ.get("VA_HOTKEY_QUIT", CFG["hotkey_quit"])
@@ -2827,6 +2831,7 @@ class KeyControl:
         self._text_hook = None
         self._buffer = []          # typed characters in text mode
         self._enter_count = 0      # consecutive Enters (ENTERS_TO_SEND -> send)
+        self._last_voice_release = float("-inf")  # for the double-tap gesture
 
     def install(self):
         """Register the global hold-key hooks: press+release on the voice key
@@ -2846,14 +2851,23 @@ class KeyControl:
 
     # ---- voice hold ----
     def _voice_press(self, e):
-        """Voice key pressed: arm a timer so a *hold* (not a tap) starts
-        recording. Ignored if already held or not idle."""
+        """Voice key pressed: a HOLD (past HOLD_SECONDS) starts recording; a
+        quick double-tap (two presses within VOICE_DOUBLE_TAP_S) focuses the
+        ask/text bar instead - a keyboard way to type when clicking the bar
+        is awkward. A single tap does nothing. Ignored while not idle."""
         if self._voice_down or CONTROLLER.mode != "idle":
             return
+        now = time.monotonic()
+        is_double = (now - self._last_voice_release) < VOICE_DOUBLE_TAP_S
+        self._last_voice_release = float("-inf")   # consume this tap
         self._voice_down = True
-        self._voice_timer = threading.Timer(HOLD_SECONDS, self._voice_fired)
-        self._voice_timer.daemon = True
-        self._voice_timer.start()
+        if is_double:
+            self._voice_timer = None   # don't arm the hold -> no recording
+            self._focus_ask_bar()
+        else:
+            self._voice_timer = threading.Timer(HOLD_SECONDS, self._voice_fired)
+            self._voice_timer.daemon = True
+            self._voice_timer.start()
 
     def _voice_fired(self):
         """The voice key was held past HOLD_SECONDS -> begin recording."""
@@ -2862,12 +2876,25 @@ class KeyControl:
 
     def _voice_release(self, e):
         """Voice key released: cancel the pending hold timer and, if we were
-        recording, stop and send the clip for an answer."""
+        recording, stop and send the clip for an answer. The release time is
+        remembered so a fast second press reads as a double-tap."""
         self._voice_down = False
         if self._voice_timer:
             self._voice_timer.cancel()
         if CONTROLLER.recording:
             CONTROLLER.stop_voice()
+        self._last_voice_release = time.monotonic()
+
+    def _focus_ask_bar(self):
+        """Double-tap: give the ask/text bar keyboard focus. Marshalled to the
+        Tk thread via after() (this runs on the keyboard library's thread)."""
+        win = ASK_WINDOW
+        if win is None:
+            return
+        try:
+            win.root.after(0, win.focus_ask)
+        except Exception:  # noqa: BLE001 - window may already be gone
+            pass
 
     # ---- text hold ----
     def _text_press(self, e):
@@ -4053,6 +4080,8 @@ def get_lan_ip():
 WEB_SERVER = None  # set in start_web_server; used for a clean restart
 MAIN_WINDOW = None   # the window whose mainloop runs the app (kill target)
 MIN_WINDOW = None    # the window the phone's Minimize/Restore button toggles
+ASK_WINDOW = None    # the window whose ask/text bar the Right-Ctrl double-tap
+#                      focuses (set by PhoneGuiWindow; the --gui window)
 
 
 def start_web_server():
@@ -4872,11 +4901,15 @@ class PhoneGuiWindow:
         askbar = tk.Frame(self.root, bg=UI_BG)
         askbar.pack(fill="x", padx=12, pady=4)
         self.ask_var = tk.StringVar()
-        tk.Entry(askbar, textvariable=self.ask_var,
-                 font=("Segoe UI", 10), bg=UI_SURFACE, fg=UI_TEXT,
-                 insertbackground=UI_TEXT, relief="flat",
-                 highlightthickness=0, cursor="arrow").pack(
-                     side="left", fill="x", expand=True, padx=(0, 4))
+        self.ask_entry = tk.Entry(askbar, textvariable=self.ask_var,
+                                  font=("Segoe UI", 10), bg=UI_SURFACE,
+                                  fg=UI_TEXT, insertbackground=UI_TEXT,
+                                  relief="flat", highlightthickness=0,
+                                  cursor="arrow")
+        self.ask_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        # Enter in the ask bar sends the question (the phone page does the
+        # same), so a question can be asked without the mouse.
+        self.ask_entry.bind("<Return>", lambda _e: self._do_ask(False))
         self._btn(askbar, "Ask",
                   lambda: self._do_ask(False), UI_ACCENT, "white").pack(
                       side="left", padx=(0, 2))
@@ -4980,6 +5013,28 @@ class PhoneGuiWindow:
             self._grips.append(grip)
 
         self.root.after(250, self._refresh)
+
+        # Right-Ctrl double-tap focuses this window's ask bar (the --gui
+        # window is the one the user types into).
+        global ASK_WINDOW
+        ASK_WINDOW = self
+
+    def focus_ask(self):
+        """Give the ask text bar keyboard focus so a question can be typed
+        without clicking it (Right-Ctrl double-tap routes here). If the
+        window was hidden via the phone's Minimize button, show it first."""
+        try:
+            if self.root.state() == "withdrawn":
+                self.root.deiconify()
+                hwnd = int(self.root.winfo_id())
+                if hwnd:
+                    ctypes.windll.user32.ShowWindow(
+                        wintypes.HWND(hwnd), 5)   # 5 = SW_SHOW
+                self.root.lift()
+            self.ask_entry.focus_force()
+            self.ask_entry.icursor("end")
+        except Exception:  # noqa: BLE001 - window may already be destroyed
+            pass
 
     def _grip_press(self, event, corner):
         """Start a resize drag from one of the four corner grips."""

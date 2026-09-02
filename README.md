@@ -180,6 +180,9 @@ as the PC) and leave the page open — it updates automatically.
 - The current **mode** (IDLE / VOICE / TEXT / PROCESSING) is shown on the PC
   window and on the phone. The transcript/typed text and the answer appear on the
   phone.
+- **Double-tap Right Ctrl** (two quick presses) focuses the **Ask** text bar
+  on the PC window, so you can type a question with the keyboard when clicking
+  the bar is awkward — type, then press **Enter** to send.
 - `Ctrl+Alt+Q` — quit (or close the window / end the `pythonw` task).
 
 > The laptop **FN key cannot be used** — it's handled inside the keyboard

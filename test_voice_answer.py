@@ -2006,5 +2006,80 @@ class TestLiveStartRace(unittest.TestCase):
             self._restore_env(le)
 
 
+class TestVoiceDoubleTap(unittest.TestCase):
+    """Double-tap Right Ctrl focuses the ask text bar (a keyboard route into
+    typing when clicking the bar is awkward) instead of arming the
+    hold-to-record timer; single taps stay inert and holds still record."""
+
+    def setUp(self):
+        self._mode = va.CONTROLLER.mode
+        self._win = va.ASK_WINDOW
+        va.CONTROLLER.mode = "idle"
+        self.kc = va.KeyControl()
+        self.kc._voice_down = False
+        self.kc._voice_timer = None
+        self.kc._last_voice_release = float("-inf")
+
+    def tearDown(self):
+        va.CONTROLLER.mode = self._mode
+        va.ASK_WINDOW = self._win
+        if self.kc._voice_timer is not None:
+            self.kc._voice_timer.cancel()
+
+    def test_single_tap_arms_hold_timer(self):
+        """A lone tap must keep arming the hold-to-record timer."""
+        self.kc._voice_press(None)
+        self.assertIsNotNone(self.kc._voice_timer)
+        self.kc._voice_release(None)
+
+    def test_double_tap_focuses_ask_bar_and_skips_hold(self):
+        """Two quick presses must schedule ask-bar focus and NOT arm the
+        hold timer (so no accidental recording)."""
+        scheduled = []
+
+        class FakeRoot:
+            def after(self, ms, fn, *a):
+                scheduled.append(fn)
+                return 1
+
+        class FakeWin:
+            def __init__(self):
+                self.root = FakeRoot()
+
+            def focus_ask(self):
+                pass
+
+        va.ASK_WINDOW = FakeWin()
+        try:
+            self.kc._voice_press(None)     # tap 1: arms the hold timer
+            self.assertIsNotNone(self.kc._voice_timer)
+            self.kc._voice_timer.cancel()
+            self.kc._voice_timer = None
+            self.kc._voice_release(None)
+            self.kc._voice_press(None)     # tap 2 within the window
+            self.assertIsNone(self.kc._voice_timer)  # hold NOT armed
+            self.assertEqual(len(scheduled), 1)      # focus WAS scheduled
+            scheduled[0]()                 # run the Tk-thread callback
+            self.assertFalse(va.CONTROLLER.recording)
+        finally:
+            if self.kc._voice_timer is not None:
+                self.kc._voice_timer.cancel()
+            self.kc._voice_release(None)
+
+    def test_press_ignored_while_not_idle(self):
+        """The gesture must not fire while the app is busy (e.g. typing)."""
+        va.CONTROLLER.mode = "text"
+        scheduled = []
+        va.ASK_WINDOW = type("F", (), {"root": type(
+            "R", (), {"after": lambda self, ms, fn, *a:
+                      (scheduled.append(fn), 1)[1]})()})()
+        try:
+            self.kc._voice_press(None)
+            self.assertIsNone(self.kc._voice_timer)
+            self.assertEqual(scheduled, [])
+        finally:
+            self.kc._voice_release(None)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
