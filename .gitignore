@@ -13,3 +13,8 @@ config.json
 
 # Local test scratch
 _test_silence.wav
+
+# PyInstaller build artifacts (large; dist holds the local stealth exe)
+build/
+dist/
+*.spec.bak

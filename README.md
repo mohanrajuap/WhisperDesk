@@ -269,6 +269,13 @@ More phone niceties:
 - **History persists** across restarts (saved to `history.json`, git-ignored).
 - The capture line shows the **token count** for each answer (both engines), so
   you can see your usage.
+- **Minimize PC / Restore PC** — one button on the phone page hides the PC's
+  GUI window (the always-on-top mirror, which has no natural minimize button);
+  the same button then reads **Restore PC** and brings it back. The window
+  keeps its hidden-from-screen-share protection while minimized.
+- **Kill app** — stops Voice Answer on the PC straight from the phone. It asks
+  for a passcode first (`kill_passcode` in `config.json`, default `1234`), so
+  a stray tap can't kill it.
 
 The log rotates automatically, and a typo'd key in `config.json` is now logged
 as a warning (previously it was silently ignored).

@@ -664,6 +664,8 @@ DEFAULT_CONFIG = {
     # Hold the mute button this long to trigger "Screenshot -> Ask" instead of
     # muting. 0 disables the long-press shortcut.
     "mouse_longpress_ms": 700,
+    # Passcode required by the phone page's "Kill app" button (stops the app).
+    "kill_passcode": "1234",
 }
 
 
@@ -892,6 +894,8 @@ MOUSE_UNMUTE_BTN = str(CFG.get("mouse_unmute_button", "x2"))
 MOUSE_SINGLE_BUTTON = bool(CFG.get("mouse_single_button", False))
 MOUSE_DOUBLE_MS = int(CFG.get("mouse_double_click_ms", 450))
 MOUSE_LONGPRESS_MS = max(0, int(CFG.get("mouse_longpress_ms", 700)))
+# Passcode required by the phone page's "Kill app" button (stops the app).
+KILL_PASSCODE = str(CFG.get("kill_passcode", "1234") or "1234")
 
 VOICE_KEY = os.environ.get("VA_VOICE_KEY", CFG["voice_key"])
 TEXT_KEY = os.environ.get("VA_TEXT_KEY", CFG["text_key"])
@@ -1651,6 +1655,7 @@ class State:
         self.muted = False        # when True, audio is not sent to the model
         self.mouse_control = MOUSE_CONTROL_DEFAULT
         self.screenshot_monitor = SCREENSHOT_MONITOR
+        self.gui_minimized = False   # PC window hidden via phone Minimize button
 
     _HIST_FILE = os.path.join(BASE_DIR, "history.json")
 
@@ -1723,6 +1728,7 @@ class State:
                 "history": [dict(h) for h in self.history],
                 "muted": self.muted, "mouse_control": self.mouse_control,
                 "screenshot_monitor": self.screenshot_monitor,
+                "gui_minimized": self.gui_minimized,
                 "monitors": MONITOR_COUNT,
             }
 
@@ -2089,6 +2095,8 @@ class Controller:
             transcript = self.transcriber.transcribe(
                 wav, vocab=self.vocab_hint())
             hear_secs = time.monotonic() - t_hear  # Whisper transcription time
+            log.info("manual transcribe: %s audio, heard in %.3fs",
+                     getattr(self.recorder, "last_secs", 0) or 0, hear_secs)
             try:
                 os.remove(wav)
             except OSError:
@@ -2719,6 +2727,9 @@ class LiveEngine:
         text = CONTROLLER.transcriber.transcribe(
             path, beam_size=LIVE_BEAM, vocab=CONTROLLER.vocab_hint())
         hear_secs = time.monotonic() - t_hear
+        audio_dur = len(raw) / rate if rate else 0
+        log.info("live transcribe: %.1fs audio, heard in %.3fs",
+                 audio_dur, hear_secs)
         try:
             os.remove(path)
         except OSError:
@@ -3289,6 +3300,8 @@ PHONE_HTML = """<!doctype html>
   #checkbtn{ background:var(--surface2); color:var(--text); border-color:var(--border2); }
   #mutebtn{ background:var(--surface2); color:var(--text); border-color:var(--border2); }
   #mutebtn.muted{ background:linear-gradient(135deg,#dc2626,#ef4444); color:#fff; border-color:transparent; }
+  #minbtn{ background:var(--surface2); color:var(--text); border-color:var(--border2); }
+  #killbtn{ background:linear-gradient(135deg,#dc2626,#ef4444); }
 
   .qline{ margin:14px 6px 0; font-size:13px; line-height:1.45; color:var(--muted);
           white-space:pre-wrap; word-wrap:break-word; }
@@ -3398,6 +3411,10 @@ PHONE_HTML = """<!doctype html>
         <select id="monitor" onchange="setMonitor()" style="display:none"></select>
         <button id="shotbtn" class="btn" onclick="screenshot()">Screenshot &rarr; ask</button>
         <button id="checkbtn" class="btn" onclick="checkConn()">Check</button>
+      </div>
+      <div class="row">
+        <button id="minbtn" class="btn" onclick="toggleMinimize()">Minimize PC</button>
+        <button id="killbtn" class="btn" onclick="killApp()">Kill app</button>
       </div>
     </section>
    </div>
@@ -3588,6 +3605,26 @@ async function checkConn(){
   try{ await fetch('/check', {method:'POST'}); }catch(e){}
   poll();
 }
+async function toggleMinimize(){
+  try{ await fetch('/minimize', {method:'POST'}); }catch(e){}
+  setTimeout(poll, 300);   // small delay so the toggle has run server-side
+}
+async function killApp(){
+  const code = prompt('Enter passcode to stop Voice Answer on the PC:');
+  if (code === null) return;
+  const el = document.getElementById('answer');
+  let j = null;
+  try{
+    const r = await fetch('/kill?code=' + encodeURIComponent(code.trim()),
+                          {method:'POST'});
+    j = await r.json();
+  }catch(e){}
+  if (j && j.ok){
+    el.textContent = 'Stopping Voice Answer... this page will go offline.';
+  } else {
+    el.textContent = 'Kill failed: wrong passcode.';
+  }
+}
 async function toggleMute(){
   try{ await fetch('/mute', {method:'POST'}); }catch(e){}
   poll();
@@ -3717,6 +3754,8 @@ function render(s){
   const mb = document.getElementById('mutebtn');
   mb.textContent = s.muted ? 'Unmute' : 'Mute';
   mb.classList.toggle('muted', s.muted);
+  const minb = document.getElementById('minbtn');
+  minb.textContent = s.gui_minimized ? 'Restore PC' : 'Minimize PC';
   syncRoles(s);
   syncTopics(s);
   syncMonitors(s);
@@ -3927,6 +3966,51 @@ class Handler(BaseHTTPRequestHandler):
             CONTROLLER.set_screenshot_monitor(name)
             self._send(200, json.dumps({"ok": True, "screenshot_monitor":
                        CONTROLLER.screenshot_monitor}), "application/json")
+        elif self.path.startswith("/minimize"):
+            # Toggle the PC GUI window hidden/visible (phone button). Tk calls
+            # must run on the Tk thread, so schedule via after().
+            win = MIN_WINDOW
+            ok = False
+            if win is not None:
+                try:
+                    win.root.after(0, win.toggle_minimize)
+                    ok = True
+                except Exception:  # noqa: BLE001 - window may already be gone
+                    pass
+            self._send(200, json.dumps({"ok": ok}), "application/json")
+        elif self.path.startswith("/kill"):
+            # Stop the whole app from the phone. Requires the passcode
+            # (config "kill_passcode"; default 1234) so a stray tap - or
+            # someone else on the LAN - can't kill it.
+            code = (q.get("code") or [""])[0].strip()
+            if code != KILL_PASSCODE:
+                log.warning("kill request rejected (wrong passcode)")
+                self._send(200, json.dumps(
+                    {"ok": False, "error": "wrong passcode"}),
+                    "application/json")
+                return
+            win = MAIN_WINDOW
+            if win is None:
+                self._send(200, json.dumps(
+                    {"ok": False, "error": "no window"}), "application/json")
+                return
+            log.info("kill requested from phone (passcode accepted)")
+
+            def die():
+                """Destroy the main window on the Tk thread -> the mainloop
+                returns and the normal shutdown path (LIVE/KEYS/MOUSE/recorder)
+                runs before the process exits."""
+                try:
+                    win.root.destroy()
+                except Exception:  # noqa: BLE001 - may already be closed
+                    pass
+            try:
+                # Slight delay so this response flushes before the server dies.
+                win.root.after(400, die)
+                self._send(200, json.dumps({"ok": True}), "application/json")
+            except Exception:  # noqa: BLE001 - window may already be gone
+                self._send(200, json.dumps(
+                    {"ok": False, "error": "no window"}), "application/json")
         else:
             self._send(404, "not found", "text/plain")
 
@@ -3946,6 +4030,8 @@ def get_lan_ip():
 
 
 WEB_SERVER = None  # set in start_web_server; used for a clean restart
+MAIN_WINDOW = None   # the window whose mainloop runs the app (kill target)
+MIN_WINDOW = None    # the window the phone's Minimize/Restore button toggles
 
 
 def start_web_server():
@@ -4603,11 +4689,8 @@ class ControlWindow:
     def _toggle_visible(self):
         """Show or hide the PC window (the Ctrl+Alt+W hotkey; used to get the
         window back when the app started hidden). Runs on the Tk main thread
-        via root.after(), so it's safe from the hotkey thread.
-
-        Note: on Windows, a window withdrawn before it was ever shown can't be
-        re-shown by Tk's deiconify() alone - the Tk state goes 'normal' but the
-        OS window stays hidden. Force ShowWindow() so it really appears."""
+        via root.after(), so it's safe from the hotkey thread. Mirrors the new
+        state to STATE.gui_minimized so the phone's button label stays right."""
         try:
             if self.root.state() == "withdrawn":
                 self.root.deiconify()
@@ -4617,10 +4700,16 @@ class ControlWindow:
                         wintypes.HWND(hwnd), 5)   # 5 = SW_SHOW
                 self.root.lift()
                 self.root.focus_force()
+                STATE.update(gui_minimized=False)
             else:
                 self.root.withdraw()
+                STATE.update(gui_minimized=True)
         except Exception:  # noqa: BLE001 - window may already be destroyed
             pass
+
+    def toggle_minimize(self):
+        """Phone 'Minimize/Restore PC' button target - same as the hotkey."""
+        self._toggle_visible()
 
     def run(self):
         """Enter the Tk event loop on the main thread (blocks until closed)."""
@@ -5145,6 +5234,30 @@ class PhoneGuiWindow:
             self.root.after(100, self._apply_affinity)
         except Exception as e:  # noqa: BLE001
             log.warning("SetWindowDisplayAffinity exception: %s", e)
+
+    def toggle_minimize(self):
+        """Hide the window (withdraw) or bring it back - the phone page's
+        'Minimize PC' / 'Restore PC' button. A window hidden via withdraw()
+        keeps its WDA_EXCLUDEFROMCAPTURE affinity, so it never shows in a
+        screen share either way. The new state is mirrored to STATE so the
+        phone button label flips."""
+        try:
+            if self.root.state() == "withdrawn":
+                self.root.deiconify()
+                hwnd = int(self.root.winfo_id())
+                if hwnd:
+                    # Windows: deiconify() alone can leave a never-shown OS
+                    # window hidden - force a real SW_SHOW (same trick as
+                    # ControlWindow._toggle_visible).
+                    ctypes.windll.user32.ShowWindow(
+                        wintypes.HWND(hwnd), 5)   # 5 = SW_SHOW
+                self.root.lift()
+                STATE.update(gui_minimized=False)
+            else:
+                self.root.withdraw()
+                STATE.update(gui_minimized=True)
+        except Exception:  # noqa: BLE001 - window may already be destroyed
+            pass
 
     def _refresh(self):
         snap = STATE.snapshot()
@@ -6601,6 +6714,19 @@ class PremiumWindow:
         c.create_oval(0, 0, 10, 10, fill=bg, outline="")
         return c
 
+    def toggle_minimize(self):
+        """Phone 'Minimize/Restore PC' button target for premium mode."""
+        try:
+            if self.root.state() == "withdrawn":
+                self.root.deiconify()
+                self.root.lift()
+                STATE.update(gui_minimized=False)
+            else:
+                self.root.withdraw()
+                STATE.update(gui_minimized=True)
+        except Exception:  # noqa: BLE001 - window may already be destroyed
+            pass
+
     # -- window run loop ------------------------------------------------- #
     def run(self):
         """Enter the Tk event loop on the main thread (blocks until closed)."""
@@ -6611,6 +6737,7 @@ def main():
     """Entry point: start the web server, build the PC window, kick off model
     loading, register the global hotkeys + hold-keys (+ mouse control if
     configured), then run the Tk event loop. On exit, tear everything down."""
+    global MAIN_WINDOW, MIN_WINDOW   # phone Kill / Minimize button targets
     log.info("starting up")
     # Process-wide: hide every Tk dropdown popup from screen-share capture at
     # the instant it opens (native #32768/SysShadow windows the 100ms poll
@@ -6642,6 +6769,8 @@ def main():
         # GUI mode: PhoneGuiWindow owns the sole Tk root + mainloop.
         # ControlWindow is not created at all.
         phone_gui = PhoneGuiWindow()
+        MAIN_WINDOW = phone_gui
+        MIN_WINDOW = phone_gui
         threading.Thread(target=load_models, args=(phone_gui,), daemon=True).start()
         if CONTROLLER.engine == "offline":
             threading.Thread(target=warm_up_llm, daemon=True).start()
@@ -6670,6 +6799,10 @@ def main():
             phone_gui = None
         else:
             phone_gui = PhoneGuiWindow()
+        MAIN_WINDOW = window
+        MIN_WINDOW = phone_gui if phone_gui is not None else window
+        if START_HIDDEN:
+            STATE.update(gui_minimized=True)
 
         threading.Thread(target=load_models, args=(window,), daemon=True).start()
         if CONTROLLER.engine == "offline":
@@ -6707,6 +6840,10 @@ def main():
         else:
             # Normal mode: PhoneGuiWindow syncs in background, invisible to capture.
             phone_gui = PhoneGuiWindow()
+        MAIN_WINDOW = window
+        MIN_WINDOW = phone_gui if phone_gui is not None else window
+        if START_HIDDEN:
+            STATE.update(gui_minimized=True)
 
         threading.Thread(target=load_models, args=(window,), daemon=True).start()
         if CONTROLLER.engine == "offline":
