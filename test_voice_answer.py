@@ -1877,5 +1877,134 @@ class TestRealWhisper(unittest.TestCase):
         self.assertEqual(out, "")
 
 
+class TestPhoneGuiButtons(unittest.TestCase):
+    """Regression: PhoneGuiWindow's 'New' and 'Clear' buttons called
+    STATE.history_clear() - a method that doesn't exist (it's clear_history) -
+    so both silently did nothing (Tk swallows the AttributeError, and pythonw
+    has no console). These tests drive the real Tk widgets."""
+
+    def setUp(self):
+        self._saved = (va.STATE.history[:], va.CONTROLLER.context[:])
+        va.STATE.clear_history()
+        self.win = va.PhoneGuiWindow()
+
+    def tearDown(self):
+        try:
+            self.win.root.destroy()
+        except Exception:
+            pass
+        va.STATE.history, va.CONTROLLER.context = self._saved
+        va.STATE._save_history()
+
+    def test_new_button_still_asks_and_keeps_history(self):
+        """Clicking New (fresh session) must dispatch the question and NOT
+        wipe the visible history - matching the phone page's /ask?fresh=1."""
+        import unittest.mock as mock
+        va.STATE.add_history("old q", "old a")
+        done = threading.Event()
+        self.win.ask_var.set("what is a join?")
+        with mock.patch.object(va.CONTROLLER, "answer_text",
+                               side_effect=lambda text, fresh=False:
+                               done.set()) as f:
+            self.win._do_ask(True)   # used to raise AttributeError here
+            self.assertTrue(done.wait(2), "answer_text was never called")
+        f.assert_called_once_with("what is a join?", True)
+        self.assertEqual(len(va.STATE.history), 1)  # history preserved
+
+    def test_clear_button_empties_history_and_context(self):
+        """Clicking Clear must empty the history AND the follow-up context,
+        like the phone page's /clear endpoint."""
+        va.STATE.add_history("q1", "a1")
+        va.CONTROLLER.context = [("q1", "a1")]
+        self.win._clear_history()      # used to raise AttributeError here
+        self.assertEqual(va.STATE.history, [])
+        self.assertEqual(va.CONTROLLER.context, [])
+
+
+class TestLiveStartRace(unittest.TestCase):
+    """Regression: LiveEngine.start() used to check `self.active` seconds
+    before setting it (the Silero VAD model load sits in that gap), so two
+    rapid toggles could both pass and spawn two workers + two audio streams -
+    every utterance then got answered twice. The _start_lock + _starting flag
+    makes the second caller a no-op."""
+
+    def _patched_engine(self, vad_delay=0.3):
+        """A LiveEngine whose slow parts are stubbed: VadGate 'loads' after a
+        delay (the multi-second ONNX load), and the worker records that it
+        spawned and reports a successful open. Returns (engine, VadClass,
+        spawned-list)."""
+        le = va.LiveEngine()
+        spawned = []
+
+        class SlowVad:
+            ok = True
+
+            def __init__(self):
+                time.sleep(vad_delay)   # the slow ONNX session load
+
+            def reset(self):
+                pass
+
+            def speech_prob(self, *a, **k):
+                return None
+
+        def fake_run():
+            spawned.append(1)
+            le._open_result = True
+            le._open_done.set()
+            # No loop here (the real worker would); the test only needs the
+            # startup handshake to complete.
+
+        le._run = fake_run
+        return le, SlowVad, spawned
+
+    def _patch_env(self, SlowVad):
+        self._old = (va.VadGate, va.CONTROLLER.ready,
+                     va.CONTROLLER.transcriber, va.CONTROLLER.mode,
+                     va.STATE.snapshot()["mode"])
+        va.VadGate = SlowVad
+        va.CONTROLLER.ready = True
+        va.CONTROLLER.transcriber = object()
+
+    def _restore_env(self, le):
+        (va.VadGate, va.CONTROLLER.ready,
+         va.CONTROLLER.transcriber, va.CONTROLLER.mode, mode) = self._old
+        va.STATE.update(mode=mode, status="idle")
+        le.active = False
+
+    def test_concurrent_start_spawns_single_worker(self):
+        le, SlowVad, spawned = self._patched_engine()
+        self._patch_env(SlowVad)
+        try:
+            threads = [threading.Thread(target=le.start) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+            self.assertEqual(spawned, [1])          # exactly ONE worker, ever
+            self.assertTrue(le.active)
+            self.assertFalse(le._starting)          # flag released
+        finally:
+            self._restore_env(le)
+
+    def test_start_returns_fast_when_already_starting(self):
+        """A second call that arrives mid-startup must return immediately
+        (no second worker, no blocking on the lock)."""
+        le, SlowVad, spawned = self._patched_engine(vad_delay=0.5)
+        self._patch_env(SlowVad)
+        try:
+            first = threading.Thread(target=le.start)
+            first.start()
+            time.sleep(0.1)                  # first call is inside VadGate load
+            t0 = time.monotonic()
+            le.start()                       # second call: must not block
+            elapsed = time.monotonic() - t0
+            first.join(timeout=15)
+            self.assertLess(elapsed, 0.05)   # returned ~instantly
+            self.assertEqual(spawned, [1])
+        finally:
+            self._restore_env(le)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2449,6 +2449,8 @@ class LiveEngine:
         self._open_done = None    # set when the worker finishes the open
         self._open_result = None  # True on success, else the exception
         self._vad = None          # Silero VAD gate (lazily built on start)
+        self._start_lock = threading.Lock()  # serializes start() entry
+        self._starting = False    # True while a start() is still in flight
 
     def _open(self, attempts=3):
         """(Re)open the loopback stream on the current default output.
@@ -2501,47 +2503,66 @@ class LiveEngine:
     def start(self):
         """Begin continuous live mode: spawn the worker thread (which opens and
         owns the audio stream on a COM-initialized thread) and wait for the open
-        to succeed before flipping the UI to 'live'."""
-        if self.active or np is None:
-            if np is None:
-                STATE.update(answer="Live mode needs numpy (pip install numpy).")
-            return
-        if not (CONTROLLER.ready and CONTROLLER.transcriber):
-            return
-        self._speech = []
-        self._silence_ms = 0.0
-        self._utt_ms = 0.0
-        self._have_speech = False
-        self._last_dev_check = time.time()
-        # Build the Silero VAD gate once (kept for the process). If it can't
-        # load, _vad.ok stays False and _cb falls back to the loudness gate.
-        if LIVE_VAD and self._vad is None:
-            self._vad = VadGate()
-        if self._vad is not None:
-            self._vad.reset()
-        self._open_result = None
-        self._open_done = threading.Event()
-        self.active = True
-        # The worker thread opens and owns the audio stream. It must run on a
-        # thread with COM initialized (WASAPI requirement) - opening on the
-        # caller's thread fails with -9999 when started from the phone's HTTP
-        # worker thread (no COM). So the open happens inside _run().
-        threading.Thread(target=self._run, daemon=True).start()
-        self._open_done.wait(6.0)
-        if self._open_result is not True:
-            self.active = False
-            e = self._open_result
-            log.error("live start failed: %s", e)
-            STATE.update(mode="idle", status="idle",
-                         answer="Live mode could not start - the audio device "
-                         "is busy or was just changed. Make sure sound is "
-                         "playing on your default output device, then try "
-                         f"again. ({e})")
-            return
-        CONTROLLER.mode = "live"
-        STATE.update(mode="live", status="idle", transcript="", capture="live",
-                     answer="Live mode ON - listening continuously...")
-        log.info("live started (%dch %dHz)", self._channels, self._rate)
+        to succeed before flipping the UI to 'live'.
+
+        Reentrancy-safe: the `self.active` check below used to run seconds
+        before `self.active = True` was set (the Silero VAD model load sits in
+        that gap), so two rapid toggles - phone + PC, or a double-tap - could
+        both pass it and spawn two workers/two streams. The `_start_lock` +
+        `_starting` flag closes that window: the first caller marks 'starting'
+        atomically, and any call that arrives before start() finishes returns
+        immediately. The lock is never held across the slow VAD load."""
+        with self._start_lock:
+            if self.active or self._starting or np is None:
+                if np is None:
+                    STATE.update(
+                        answer="Live mode needs numpy (pip install numpy).")
+                return
+            if not (CONTROLLER.ready and CONTROLLER.transcriber):
+                return
+            self._starting = True
+        try:
+            self._speech = []
+            self._silence_ms = 0.0
+            self._utt_ms = 0.0
+            self._have_speech = False
+            self._last_dev_check = time.time()
+            # Build the Silero VAD gate once (kept for the process). If it can't
+            # load, _vad.ok stays False and _cb falls back to the loudness gate.
+            if LIVE_VAD and self._vad is None:
+                self._vad = VadGate()
+            if self._vad is not None:
+                self._vad.reset()
+            self._open_result = None
+            self._open_done = threading.Event()
+            self.active = True
+            # The worker thread opens and owns the audio stream. It must run on
+            # a thread with COM initialized (WASAPI requirement) - opening on
+            # the caller's thread fails with -9999 when started from the phone's
+            # HTTP worker thread (no COM). So the open happens inside _run().
+            threading.Thread(target=self._run, daemon=True).start()
+            self._open_done.wait(6.0)
+            if self._open_result is not True:
+                self.active = False
+                e = self._open_result
+                log.error("live start failed: %s", e)
+                STATE.update(mode="idle", status="idle",
+                             answer="Live mode could not start - the audio "
+                             "device is busy or was just changed. Make sure "
+                             "sound is playing on your default output device, "
+                             "then try "
+                             f"again. ({e})")
+                return
+            CONTROLLER.mode = "live"
+            STATE.update(mode="live", status="idle", transcript="",
+                         capture="live",
+                         answer="Live mode ON - listening continuously...")
+            log.info("live started (%dch %dHz)", self._channels, self._rate)
+        finally:
+            # Keep _starting set until start() has fully returned, so a retry
+            # can't overlap the tail of a failing first attempt.
+            with self._start_lock:
+                self._starting = False
 
     def _flush(self):
         """Hand the current buffer to the worker if it's long enough."""
@@ -5075,12 +5096,14 @@ class PhoneGuiWindow:
             pass
 
     def _do_ask(self, new_session):
+        """Ask bar Ask/New buttons. `new_session` (the red New button) only
+        drops the follow-up thread - answer_text(fresh=True) resets
+        CONTROLLER.context; the visible History is kept, exactly like the
+        phone page's red New button (/ask?fresh=1)."""
         text = self.ask_var.get().strip()
         if not text:
             return
         self.ask_var.set("")
-        if new_session:
-            STATE.history_clear()
         threading.Thread(target=CONTROLLER.answer_text,
                          args=(text, new_session), daemon=True).start()
 
@@ -5100,7 +5123,10 @@ class PhoneGuiWindow:
                                       font=("Consolas", max(8, size - 10)))
 
     def _clear_history(self):
-        STATE.history_clear()
+        """Clear button: empty the visible history AND the follow-up context,
+        exactly like the phone page's /clear endpoint."""
+        STATE.clear_history()
+        CONTROLLER.context = []
         self.history_list.delete("1.0", "end")
 
     def _set_answer_text(self, text, muted=False):
