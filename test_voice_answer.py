@@ -108,9 +108,12 @@ class FakeSSE(BaseHTTPRequestHandler):
 
 class FakeStallSSE(BaseHTTPRequestHandler):
     """Sends one token, then goes silent for 3s before finishing. The client's
-    stall watchdog must abort (1s in the tests) instead of waiting it out."""
+    stall watchdog must abort (1s in the tests) instead of waiting it out.
+    `pre_delay` makes the server stay silent before its first byte, so the
+    request can never win a race (deterministic loser)."""
 
     protocol_version = "HTTP/1.1"
+    pre_delay = 0.0            # tests: stay silent this long before replying
 
     def log_message(self, *args):
         pass
@@ -121,6 +124,8 @@ class FakeStallSSE(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         self.rfile.read(n)
+        if type(self).pre_delay:
+            time.sleep(type(self).pre_delay)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
@@ -2764,6 +2769,35 @@ class TestOnlineStall(unittest.TestCase):
             srvA.shutdown()
             srvB.shutdown()
 
+    def test_race_returns_fast_when_loser_stalls(self):
+        # The critical regression: once a winner finishes, a silent loser
+        # must be force-aborted - the race may NOT wait out the loser's
+        # watchdog (that was the ~30s delay while Gemini was down).
+        srvA, urlA = serve(FakeSSE)
+        srvB, urlB = serve(FakeStallSSE)
+        FakeSSE.body_mode = "sse"
+        FakeStallSSE.pre_delay = 0.6       # loser is silent -> cannot win
+        oldP = dict(va.ONLINE_PROVIDERS)
+        oldS = va.LLM_STALL_SECS
+        va.LLM_STALL_SECS = 8.0            # loser would linger 8s if not aborted
+        va.ONLINE_PROVIDERS["_F"] = {"api_url": urlA, "api_key": "k",
+                                     "model": "f"}
+        va.ONLINE_PROVIDERS["_S"] = {"api_url": urlB, "api_key": "k",
+                                     "model": "s"}
+        try:
+            t0 = time.monotonic()
+            ans = va.ask_llm("hello", engine="online", race=["_F", "_S"])
+            dt = time.monotonic() - t0
+            self.assertEqual(ans, "Hi there")
+            self.assertLess(dt, 4.0)       # fast despite the 8s-stalling loser
+        finally:
+            FakeStallSSE.pre_delay = 0.0
+            va.ONLINE_PROVIDERS.clear()
+            va.ONLINE_PROVIDERS.update(oldP)
+            va.LLM_STALL_SECS = oldS
+            srvA.shutdown()
+            srvB.shutdown()
+
 
 class TestAlwaysEnglish(unittest.TestCase):
     """stt_always_english: non-Latin transcripts (Devanagari from Hinglish
@@ -2815,8 +2849,10 @@ class TestAlwaysEnglish(unittest.TestCase):
         self.assertEqual(va.to_english_letters(hindi), hindi)
 
 
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 
 
 

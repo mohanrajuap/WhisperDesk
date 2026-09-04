@@ -2185,7 +2185,7 @@ def _stall_message(model):
 
 
 def _ask_online(messages, on_delta=None, usage=None, cap=None, provider=None,
-                should_stop=None):
+                should_stop=None, on_open=None):
     """Online path: stream a chat completion from an OpenAI-compatible API
     (DeepSeek/Kimi/Gemini/...). Parses SSE 'data:' chunks for tokens and the
     usage record; returns an error string (not an exception) on HTTP errors so
@@ -2237,6 +2237,8 @@ def _ask_online(messages, on_delta=None, usage=None, cap=None, provider=None,
         log.error("online API %s: %s", resp.status_code, body)
         return (f"Online API error {resp.status_code} "
                 f"(model='{model}'): {body[:300]}")
+    if on_open is not None:
+        on_open(resp)          # race mode: register to force-abort later
     parts = []
     raw_lines = []       # kept in case the endpoint ignores stream=True
     reasoning_seen = False   # reasoning models stream 'reasoning_content' first
@@ -2327,18 +2329,20 @@ def _race_online(messages, on_delta=None, usage=None, cap=None,
     FIRST one that starts producing an answer. Whoever emits the first answer
     token becomes the provisional winner and streams to the UI immediately.
 
-    Hot-standby failover: the losers are NOT cancelled instantly. They keep
-    streaming until the winner is *confirmed* - it either completes or streams
-    cleanly for RACE_CONFIRM_SECS. If the provisional winner stalls or dies
-    before confirmation it is demoted, and a standby (a loser that already
-    produced a full clean answer, or one still streaming) takes over. A winner
-    that stalls AFTER confirmation keeps its partial answer with a cut-off
-    note - the UI never freezes either way.
+    Hot-standby failover: the losers are NOT cancelled on the first token.
+    They keep streaming until the winner is *confirmed* - it either completes
+    or streams cleanly for RACE_CONFIRM_SECS. If the provisional winner
+    stalls or dies before confirmation it is demoted, and a standby (a loser
+    that already produced a full clean answer, or one still streaming) takes
+    over. A winner that stalls AFTER confirmation keeps its partial answer
+    with a cut-off note.
 
-    Concurrency-safe display: a single lock decides the winner atomically, so
-    even if two providers respond at the exact same instant only ONE ever
-    writes to the UI - a tie can never interleave or corrupt the shown
-    answer."""
+    Once a final answer exists the remaining threads are force-aborted (their
+    sockets closed), so a stalled loser can never delay the result - the race
+    returns as soon as a winner is decided, not when the slowest provider
+    dies. Concurrency-safe display: a single lock decides the winner
+    atomically, so even if two providers respond at the exact same instant
+    only ONE ever writes to the UI."""
     provs = [(n, ONLINE_PROVIDERS[n]) for n in (provider_names or [])
              if n in ONLINE_PROVIDERS]
     if len(provs) == 0:                    # nothing named -> active provider
@@ -2352,6 +2356,7 @@ def _race_online(messages, on_delta=None, usage=None, cap=None,
     result = {"answer": None}              # the winner's final text
     errors = []                            # error/stall replies from losers
     standbys = []                          # full clean answers from losers
+    resps = {}                             # name -> open response, to abort
 
     def claim(name):
         """Become the provisional winner on the first answer token. Returns
@@ -2367,11 +2372,23 @@ def _race_online(messages, on_delta=None, usage=None, cap=None,
     def is_stall(ans):
         return ans is not None and STALL_MARK in ans
 
+    def abort_losers(keep=None):
+        """Close every loser's open response so a thread blocked waiting for
+        data (a stalled provider) returns immediately instead of running out
+        its read timeout. Callers must hold `lock`."""
+        for n, r in list(resps.items()):
+            if n != keep and r is not None:
+                try:
+                    r.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
     def finalize(name, ans, u):
         result["answer"] = ans
         if usage is not None:
             usage.update(u)
             usage["provider"] = name   # record who won the race
+        abort_losers(keep=name)
 
     def demote(name):
         """Release the race after a provisional winner stalled. A standby
@@ -2413,10 +2430,14 @@ def _race_online(messages, on_delta=None, usage=None, cap=None,
                     return True
                 return time.monotonic() - winner["t"] > RACE_CONFIRM_SECS
 
+        def on_open(r):
+            with lock:
+                resps[name] = r
+
         u = {}
         try:
             ans = _ask_online(messages, od, u, cap, provider=prov,
-                              should_stop=should_stop)
+                              should_stop=should_stop, on_open=on_open)
         except Exception as e:  # noqa: BLE001
             ans = None
             err = f"{name}: {e}"
@@ -2453,8 +2474,20 @@ def _race_online(messages, on_delta=None, usage=None, cap=None,
                for n, p in provs]
     for t in threads:
         t.start()
+    # Wait until a final answer exists or every provider has finished (each
+    # thread is bounded by its own stall watchdog, so this always ends).
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        with lock:
+            if result["answer"] is not None:
+                break
+        if not any(t.is_alive() for t in threads):
+            break
+        time.sleep(0.2)
+    with lock:
+        abort_losers()                       # nothing may linger past here
     for t in threads:
-        t.join(timeout=240)
+        t.join(timeout=2)
 
     if result["answer"] is not None:
         return result["answer"]
