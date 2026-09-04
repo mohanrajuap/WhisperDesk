@@ -259,6 +259,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import queue
 import requests
+import urllib3
 import tkinter as tk
 from tkinter import messagebox
 
@@ -564,6 +565,9 @@ DEFAULT_CONFIG = {
     "ollama_keep_alive": "30m",   # keep the model in RAM this long after use
     "max_answer_tokens": 400,     # hard cap on answer length (0 = unlimited)
     "llm_temperature": 0.3,       # low = factual/consistent, high = creative
+    "llm_stall_secs": 30,         # online API: abort if no data arrives for
+    #                               this long (stalled/queued provider); the
+    #                               app then recovers instead of hanging
     "whisper_language": "en",     # force transcript language ("" = auto)
     # Comma-separated technical terms fed to Whisper as a hint so it stops
     # mangling them. Add your own domain words here.
@@ -884,6 +888,17 @@ VAD_MODEL_PATH = os.path.join(BASE_DIR, "silero_vad.onnx")
 OLLAMA_KEEP_ALIVE = str(CFG.get("ollama_keep_alive", "30m"))
 MAX_ANSWER_TOKENS = int(CFG.get("max_answer_tokens", 0) or 0)
 LLM_TEMPERATURE = float(CFG.get("llm_temperature", 0.3))
+# Stall watchdog for the online APIs: a read that delivers nothing for this
+# long is a dead/queued provider, not a slow answer - abort and recover
+# instead of leaving the app stuck in 'processing' for minutes.
+LLM_STALL_SECS = float(CFG.get("llm_stall_secs", 30) or 30)
+LLM_TOTAL_SECS = 300.0            # absolute cap for one answer, even trickling
+LLM_CONNECT_SECS = 15.0           # cap for establishing the connection
+# Hot-standby window for race mode: losers keep streaming for
+# this long after the first token so a winner that dies instantly
+# can be replaced. STALL_MARK identifies stall messages.
+RACE_CONFIRM_SECS = 12.0
+STALL_MARK = "stopped responding"
 WHISPER_LANGUAGE = (CFG.get("whisper_language") or "").strip() or None
 WHISPER_VOCAB = (CFG.get("whisper_vocab") or "").strip() or None
 WHISPER_BEAM = max(1, int(CFG.get("whisper_beam_size", 5)))
@@ -2105,6 +2120,17 @@ def _ask_ollama(messages, on_delta=None, usage=None, cap=None):
     return "".join(parts).strip()
 
 
+def _stall_message(model):
+    """Friendly text when an online provider goes silent (no data for
+    LLM_STALL_SECS): the API is queued or congested, not the app."""
+    log.warning("online stall detected: %s (no data for %ss)",
+                model, int(LLM_STALL_SECS))
+    return (f"The online model '{model}' stopped responding "
+            f"(no data for {int(LLM_STALL_SECS)}s) - the API may be "
+            "congested. Press Re-ask to try again, or use the Offline "
+            "engine.")
+
+
 def _ask_online(messages, on_delta=None, usage=None, cap=None, provider=None,
                 should_stop=None):
     """Online path: stream a chat completion from an OpenAI-compatible API
@@ -2141,8 +2167,17 @@ def _ask_online(messages, on_delta=None, usage=None, cap=None, provider=None,
                "stream_options": {"include_usage": True}}
     if cap > 0:
         payload["max_tokens"] = cap
-    resp = HTTP.post(url, json=payload, headers=headers,
-                     timeout=120, stream=True)
+    # Stall watchdog: the read timeout is the time we wait for ANY data, so a
+    # provider that stops sending (or never starts) is abandoned after
+    # LLM_STALL_SECS instead of hanging the app for minutes. A provider that
+    # trickles tokens keeps the read alive; LLM_TOTAL_SECS caps even that.
+    try:
+        resp = HTTP.post(url, json=payload, headers=headers,
+                         timeout=(LLM_CONNECT_SECS, LLM_STALL_SECS),
+                         stream=True)
+    except requests.exceptions.RequestException as e:
+        log.error("online API unreachable (%s): %s", model, e)
+        return _stall_message(model)
     if resp.status_code >= 400:
         # Surface the API's real explanation (bad model, bad key, etc.)
         body = resp.text[:500]
@@ -2153,10 +2188,15 @@ def _ask_online(messages, on_delta=None, usage=None, cap=None, provider=None,
     raw_lines = []       # kept in case the endpoint ignores stream=True
     reasoning_seen = False   # reasoning models stream 'reasoning_content' first
     finish = None            # 'stop' = done, 'length' = hit the token cap
+    t_start = time.monotonic()
+    stalled = False
     try:
         for line in resp.iter_lines():
             if should_stop is not None and should_stop():
                 return ""    # another racer won -> abandon this stream
+            if time.monotonic() - t_start > LLM_TOTAL_SECS:
+                stalled = True   # alive but far too slow - keep any partial
+                break
             if not line:
                 continue
             s = (line.decode("utf-8", "replace")
@@ -2192,13 +2232,26 @@ def _ask_online(messages, on_delta=None, usage=None, cap=None, provider=None,
                     parts.append(piece)
                     if on_delta:
                         on_delta("".join(parts))
+    except (requests.exceptions.RequestException,
+            urllib3.exceptions.ReadTimeoutError,
+            urllib3.exceptions.ProtocolError) as e:
+        # The provider went silent past LLM_STALL_SECS, or the connection
+        # died mid-stream. Recover with a clear message (not a frozen UI);
+        # any answer text already shown stays, and the caller can re-ask.
+        log.error("online stream aborted (%s): %s", model, e)
+        stalled = True
     finally:
         try:
             resp.close()   # release the connection (esp. an abandoned racer)
         except Exception:  # noqa: BLE001
             pass
-    if parts:
+    if parts and not stalled:
         return "".join(parts).strip()
+    if parts and stalled:
+        return "".join(parts).strip() + "\n\n[Answer cut off - the API " \
+               "stopped responding. Press Re-ask to retry.]"
+    if stalled:
+        return _stall_message(model)
     # No answer text arrived. Explain *why* instead of dumping raw bytes.
     if finish == "length" or reasoning_seen:
         # The token cap was used up before the model produced an answer -
@@ -2218,13 +2271,21 @@ def _ask_online(messages, on_delta=None, usage=None, cap=None, provider=None,
 def _race_online(messages, on_delta=None, usage=None, cap=None,
                  provider_names=None):
     """Send the same question to several online providers at once and stream the
-    FIRST one that starts producing an answer; the rest are cancelled. Whoever
-    emits the first answer token wins.
+    FIRST one that starts producing an answer. Whoever emits the first answer
+    token becomes the provisional winner and streams to the UI immediately.
+
+    Hot-standby failover: the losers are NOT cancelled instantly. They keep
+    streaming until the winner is *confirmed* - it either completes or streams
+    cleanly for RACE_CONFIRM_SECS. If the provisional winner stalls or dies
+    before confirmation it is demoted, and a standby (a loser that already
+    produced a full clean answer, or one still streaming) takes over. A winner
+    that stalls AFTER confirmation keeps its partial answer with a cut-off
+    note - the UI never freezes either way.
 
     Concurrency-safe display: a single lock decides the winner atomically, so
-    even if two providers respond at the exact same instant only ONE ever writes
-    to the UI - a tie can never interleave or corrupt the shown answer. The
-    losers stop streaming the moment the winner is set."""
+    even if two providers respond at the exact same instant only ONE ever
+    writes to the UI - a tie can never interleave or corrupt the shown
+    answer."""
     provs = [(n, ONLINE_PROVIDERS[n]) for n in (provider_names or [])
              if n in ONLINE_PROVIDERS]
     if len(provs) == 0:                    # nothing named -> active provider
@@ -2234,64 +2295,124 @@ def _race_online(messages, on_delta=None, usage=None, cap=None,
                            provider=provs[0][1])
 
     lock = threading.Lock()
-    winner = {"name": None}                # set once, under the lock
+    winner = {"name": None, "t": 0.0, "confirmed": False}
     result = {"answer": None}              # the winner's final text
-    errors = []                            # error/empty replies from losers
+    errors = []                            # error/stall replies from losers
+    standbys = []                          # full clean answers from losers
 
     def claim(name):
-        """Atomically become the winner on the first answer token. Returns True
-        only for the single provider that wins."""
+        """Become the provisional winner on the first answer token. Returns
+        True only for the provider that currently holds the race."""
         with lock:
             if winner["name"] is None:
                 winner["name"] = name
+                winner["t"] = time.monotonic()
+                winner["confirmed"] = False
                 log.info("race winner: %s", name)
             return winner["name"] == name
+
+    def is_stall(ans):
+        return ans is not None and STALL_MARK in ans
+
+    def finalize(name, ans, u):
+        result["answer"] = ans
+        if usage is not None:
+            usage.update(u)
+            usage["provider"] = name   # record who won the race
+
+    def demote(name):
+        """Release the race after a provisional winner stalled. A standby
+        with a full clean answer is promoted; otherwise the next provider to
+        emit a token claims the race (the losers are still streaming)."""
+        log.info("race failover: %s stalled before confirmation", name)
+        winner["name"] = None
+        if standbys:
+            n2, ans2, u2 = standbys.pop(0)
+            winner["name"] = n2
+            winner["confirmed"] = True
+            if on_delta:
+                try:
+                    on_delta(ans2)
+                except Exception:  # noqa: BLE001
+                    pass
+            finalize(n2, ans2, u2)
 
     def run(name, prov):
         won = {"v": False}
 
         def od(partial):
-            # First answer token claims the race; ONLY the winner reaches the UI.
+            # First answer token claims the race; only the current winner
+            # reaches the UI (a demoted winner's later tokens are ignored).
             if claim(name):
                 won["v"] = True
                 if on_delta:
                     on_delta(partial)
 
         def should_stop():
-            w = winner["name"]
-            return w is not None and w != name
+            # Losers stop only once the winner is confirmed (completed or
+            # past the grace window). Until then they stay warm so a winner
+            # that dies instantly is replaceable.
+            with lock:
+                w = winner["name"]
+                if w is None or w == name:
+                    return False
+                if winner["confirmed"]:
+                    return True
+                return time.monotonic() - winner["t"] > RACE_CONFIRM_SECS
 
         u = {}
         try:
             ans = _ask_online(messages, od, u, cap, provider=prov,
                               should_stop=should_stop)
         except Exception as e:  # noqa: BLE001
-            with lock:
-                errors.append(f"{name}: {e}")
-            return
+            ans = None
+            err = f"{name}: {e}"
+        else:
+            err = None
         with lock:
-            if won["v"] and result["answer"] is None:
-                result["answer"] = ans
-                if usage is not None:
-                    usage.update(u)
-                    usage["provider"] = name   # record who won the race
-            elif not won["v"]:
-                errors.append(f"{name}: {ans[:120]}")
+            if winner["name"] == name:
+                if not winner["confirmed"]:
+                    if won["v"] and ans and not is_stall(ans):
+                        # Healthy completion inside the grace window.
+                        winner["confirmed"] = True
+                        if result["answer"] is None:
+                            finalize(name, ans, u)
+                    else:
+                        # Died/stalled/empty before confirmation: demote so a
+                        # standby or still-streaming provider can take over.
+                        demote(name)
+                        if err is None and ans:
+                            errors.append(f"{name}: {ans[:120]}")
+                elif result["answer"] is None:
+                    if ans and not is_stall(ans):
+                        finalize(name, ans, u)   # healthy finish after grace
+                    else:
+                        errors.append(err or f"{name}: {STALL_MARK}")
+            elif err is not None:
+                errors.append(err)
+            elif ans is not None and not is_stall(ans):
+                if ans.strip():
+                    standbys.append((name, ans, u))
+                else:
+                    errors.append(f"{name}: empty")
 
     threads = [threading.Thread(target=run, args=(n, p), daemon=True)
                for n, p in provs]
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=130)
+        t.join(timeout=240)
 
     if result["answer"] is not None:
         return result["answer"]
-    # Nobody produced an answer - surface the providers' errors if we have them.
+    # Nobody produced a final answer. If a winner streamed part of an answer
+    # and died after confirmation, say so; otherwise surface the errors.
+    if winner["name"] is not None and winner["confirmed"]:
+        return ("The answer was cut off (the provider stopped responding "
+                "after starting). Press Re-ask to try again.")
     if errors:
         return "All models failed - " + " | ".join(errors[:2])
     return "No answer from any model."
-
 
 def warm_up_llm():
     """Preload the Ollama model (with keep_alive) so the first answer

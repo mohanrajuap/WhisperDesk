@@ -106,6 +106,35 @@ class FakeSSE(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
+class FakeStallSSE(BaseHTTPRequestHandler):
+    """Sends one token, then goes silent for 3s before finishing. The client's
+    stall watchdog must abort (1s in the tests) instead of waiting it out."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _chunk(self, b):
+        self.wfile.write(("%x\r\n" % len(b)).encode() + b + b"\r\n")
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        self.rfile.read(n)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        try:
+            self._chunk(b'data: {"choices": [{"delta": {"content": "Hi"}}]}\n\n')
+            self.wfile.flush()
+            time.sleep(3.0)                      # <-- the stall
+            self._chunk(b"data: [DONE]\n\n")
+            self.wfile.write(b"0\r\n\r\n")
+        except Exception:                        # client gave up - fine
+            pass
+
+
 def seg(text, no_speech_prob=0.0, avg_logprob=-0.3):
     return types.SimpleNamespace(text=text, no_speech_prob=no_speech_prob,
                                  avg_logprob=avg_logprob)
@@ -2670,7 +2699,52 @@ class TestCloudJunkGuard(unittest.TestCase):
         self.assertNotIn("sequel", res.text)
 
 
+class TestOnlineStall(unittest.TestCase):
+    """The stall watchdog: a provider that stops sending data must be
+    abandoned with a clear message (and race mode must fail over to a
+    healthy provider) instead of hanging the app in 'processing'."""
+
+    def test_silent_provider_reports_stall(self):
+        srv, url = serve(FakeStallSSE)
+        old = (va.ONLINE_API_URL, va.ONLINE_API_KEY, va.ONLINE_MODEL,
+               va.LLM_STALL_SECS)
+        va.ONLINE_API_URL, va.ONLINE_API_KEY, va.ONLINE_MODEL = url, "k", "m"
+        va.LLM_STALL_SECS = 1.0
+        try:
+            t0 = time.monotonic()
+            ans = va.ask_llm("hello", engine="online")
+            dt = time.monotonic() - t0
+            self.assertLess(dt, 2.5)   # aborted at the ~1s stall, not 3s+
+            self.assertIn("stopped responding", ans)
+        finally:
+            (va.ONLINE_API_URL, va.ONLINE_API_KEY, va.ONLINE_MODEL,
+             va.LLM_STALL_SECS) = old
+            srv.shutdown()
+
+    def test_race_fails_over_from_stalled_provider(self):
+        srvA, urlA = serve(FakeStallSSE)
+        srvB, urlB = serve(FakeSSE)
+        FakeSSE.body_mode = "sse"
+        oldP = dict(va.ONLINE_PROVIDERS)
+        oldS = va.LLM_STALL_SECS
+        va.LLM_STALL_SECS = 1.0
+        va.ONLINE_PROVIDERS["_S"] = {"api_url": urlA, "api_key": "k",
+                                     "model": "s"}
+        va.ONLINE_PROVIDERS["_F"] = {"api_url": urlB, "api_key": "k",
+                                     "model": "f"}
+        try:
+            ans = va.ask_llm("hello", engine="online", race=["_S", "_F"])
+            self.assertEqual(ans, "Hi there")   # the healthy provider won
+        finally:
+            va.ONLINE_PROVIDERS.clear()
+            va.ONLINE_PROVIDERS.update(oldP)
+            va.LLM_STALL_SECS = oldS
+            srvA.shutdown()
+            srvB.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 
 

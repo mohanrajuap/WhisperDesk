@@ -293,6 +293,12 @@ never grows without bound.
 - `llm_temperature` — sampling temperature for both engines. Low (`0.3`,
   the default) keeps answers factual and consistent; raise toward `0.8` for
   more creative phrasing.
+- `llm_stall_secs` — online-API stall watchdog (default `30`). If a provider
+  sends no data for this long (queued/congested API), the app abandons the
+  stream with a clear "stopped responding" message instead of hanging in
+  "processing" for minutes — and race mode fails over to a healthy provider
+  (losers stay streaming as hot standby for ~12s after the first token, so a
+  provider that dies right after starting is replaced automatically).
 - `whisper_language` — force the transcript language (e.g. `en`); `""` = auto-
   detect (slower, can guess wrong).
 - `whisper_vocab` — comma-separated technical terms given to Whisper as a
