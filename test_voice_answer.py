@@ -2617,6 +2617,60 @@ class TestPhoneHtmlIds(unittest.TestCase):
             self.assertIn('id="%s"' % cid, va.PHONE_HTML)
 
 
+class TestCloudJunkGuard(unittest.TestCase):
+    """Cloud STT transcripts get the same hallucination protection local
+    Whisper has: repetition loops ("no no no..." on silence/noise) and junk
+    phrases never reach the GUI or the LLM."""
+
+    def test_pure_repetition_loop_is_dropped(self):
+        self.assertEqual(va.reject_hallucination("no no no no no no no no "
+                                                 "no no no no"), "")
+        self.assertEqual(va.reject_hallucination("No, no, no, no, no, no, "
+                                                 "no, no, no, no."), "")
+
+    def test_dominated_loop_is_dropped(self):
+        self.assertEqual(va.reject_hallucination("no " * 15 + "maybe"), "")
+
+    def test_real_speech_is_untouched(self):
+        for t in ("No, but the left join keeps every row.",
+                  "What is a left join in SQL and when should I use one "
+                  "instead of an inner join?",
+                  "ok ok thanks, and what about the index?"):
+            self.assertEqual(va.reject_hallucination(t), t)
+
+    def test_short_text_is_untouched(self):
+        t = "no no no no yes"      # 5 words: too short to judge as a loop
+        self.assertEqual(va.reject_hallucination(t), t)
+
+    def _facade(self, text):
+        saved = {k: dict(v) for k, v in va.STT_PROVIDERS.items()}
+        try:
+            va.STT_PROVIDERS["openai"] = {"api_key": "k"}
+            f = va.STTFacade(None)
+            f.set_provider("openai")
+
+            class FakeCloud:
+                name = "openai"
+
+                def transcribe(self, wav_path, options=None):
+                    return va.TranscriptResult(text, provider="openai")
+
+            f._cache["openai"] = FakeCloud()
+            return f.transcribe("x.wav")
+        finally:
+            va.STT_PROVIDERS.clear()
+            va.STT_PROVIDERS.update(saved)
+
+    def test_facade_drops_cloud_junk(self):
+        self.assertEqual(self._facade("no " * 40).text, "")
+
+    def test_facade_keeps_good_text_and_corrects(self):
+        res = self._facade("what is a sequel left join")
+        self.assertIn("SQL", res.text)
+        self.assertNotIn("sequel", res.text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 

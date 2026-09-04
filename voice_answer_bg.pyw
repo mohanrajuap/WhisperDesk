@@ -1174,6 +1174,28 @@ def clean_transcript(text):
     return text
 
 
+def reject_hallucination(text):
+    """Drop the repetition loops STT models fall into on silence/noise (the
+    classic endless "no no no"). Real speech never repeats a single word to
+    the exclusion of everything else, so a transcript that is one word
+    repeated end-to-end, or dominated by one repeated word, is a
+    hallucination - treat it as empty, like the local path's per-segment
+    no-speech filter already does. Cloud providers only return text (no
+    per-segment confidence), so the pattern has to be detected in text."""
+    if not text:
+        return text
+    words = re.findall(r"[a-z']+", text.lower())
+    if len(words) < 8:              # too short to be a repetition loop
+        return text
+    counts = {}
+    for w in words:
+        counts[w] = counts.get(w, 0) + 1
+    top, n = max(counts.items(), key=lambda kv: kv[1])
+    if n == len(words) or (n >= 8 and n >= len(words) * 0.5):
+        return ""
+    return text
+
+
 def merge_segments(segments):
     """Join Whisper segments, dropping likely-hallucinated ones and
     collapsing the repetition loops Whisper falls into on noisy audio."""
@@ -1937,9 +1959,16 @@ class STTFacade:
             raise STTError(f"STT provider '{self.provider_name}' failed: {e}",
                            self.provider_name) from e
         if prov is None:
-            return result   # local: corrections already applied inside
-        # Cloud transcripts get the same tech-term corrections as local ones.
-        result.text = apply_corrections(result.text)
+            return result   # local: corrections applied inside
+        # Cloud transcripts get the same protection local Whisper has: drop
+        # hallucinated repetition loops ("no no no..." on silence/noise) and
+        # known junk phrases before the text reaches the GUI or the LLM.
+        text = clean_transcript(reject_hallucination(result.text))
+        if not text:
+            log.info("stt[%s] -> junk transcript dropped", self.provider_name)
+            result.text = ""
+            return result
+        result.text = apply_corrections(text)
         log.info("stt[%s] -> %d chars", self.provider_name, len(result.text))
         return result
 
