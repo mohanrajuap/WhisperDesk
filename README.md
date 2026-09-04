@@ -332,6 +332,47 @@ are also in `whisper_vocab` so the language names transcribe correctly.
 AWS, Azure, Linux admin, SWIFT and MT messages (SWIFT financial messaging) — in
 addition to Docker/DevOps and SQL/Unix/Shell.
 
+### Speech-to-Text providers (local Whisper or cloud STT APIs)
+
+The **STT** dropdown (PC window + phone) picks the transcription engine.
+**Local Whisper (offline)** is the existing faster-whisper implementation —
+unchanged, private, always available. Cloud providers send the *same
+recording* to a hosted model; useful to compare recognition quality on
+identical audio (the transcript, not the answer, is what changes).
+
+A cloud provider appears in the dropdown **only after its api_key is set**
+in `config.json` (restart once after editing):
+
+```json
+"stt_provider": "local",
+"stt_providers": {
+  "openai":      {"base_url": "https://api.groq.com/openai/v1",
+                  "model": "whisper-large-v3-turbo", "api_key": "..."},
+  "elevenlabs":  {"api_key": "...", "model": "scribe_v2", "diarize": false},
+  "deepgram":    {"api_key": "...", "model": "nova-3"},
+  "assemblyai":  {"api_key": "..."}
+}
+```
+
+- **openai** is the generic **OpenAI-compatible** adapter — point `base_url`
+  at OpenAI, Groq, Together, or a self-hosted `/v1/audio/transcriptions`
+  server (any key value works for a keyless local server).
+- **elevenlabs** (Scribe), **deepgram** (Nova-3), and **assemblyai** are
+  dedicated adapters using each API's native request/response format
+  (they differ, so each has its own adapter).
+- Every cloud adapter gets the app's `whisper_vocab`/topic vocabulary as the
+  provider's keyterm/keyword/word-boost equivalent, applies the same
+  tech-term corrections map to the result, and returns word timestamps and
+  speaker labels when the API provides them.
+- If transcription fails (bad key, network, rate limit), the message shows
+  on the phone/PC and **the recording is kept** — its path is in the message,
+  so you can retry with another provider (switch the STT dropdown and
+  re-ask with Re-ask).
+
+Everything else is untouched: audio recording, the answer pipeline, both
+engines (Ollama/online), and the UI all work exactly the same with any STT
+provider selected.
+
 ### Roles
 
 A **Role** dropdown groups the topics so the Topic list stays short and

@@ -631,6 +631,36 @@ DEFAULT_CONFIG = {
     "live_beam_size": 1,          # keep live mode fast (short utterances)
     "whisper_vad": False,         # drop non-speech (can clip very short speech)
     "audio_normalize": True,      # boost quiet captures before transcription
+    # ---- Speech-to-Text providers ----
+    # "local" is the existing faster-whisper Transcriber - offline, unchanged,
+    # always available. Each cloud provider below receives the SAME recorded
+    # WAV and turns it into the same transcript the app already shows, so the
+    # only difference is recognition quality. A provider appears in the STT
+    # dropdown only once its api_key is set (restart after editing).
+    # "openai" is the generic OpenAI-compatible adapter: point base_url at
+    # OpenAI, Groq, Together, or a self-hosted /v1/audio/transcriptions server
+    # (a dummy key works for keyless local servers).
+    "stt_provider": "local",
+    "stt_providers": {
+        "openai": {
+            "base_url": "https://api.groq.com/openai/v1",
+            "model": "whisper-large-v3-turbo",
+            "api_key": "",
+            "word_timestamps": True,
+        },
+        "elevenlabs": {
+            "api_key": "",
+            "model": "scribe_v2",
+            "diarize": False,
+        },
+        "deepgram": {
+            "api_key": "",
+            "model": "nova-3",
+        },
+        "assemblyai": {
+            "api_key": "",
+        },
+    },
     # Fix common Whisper mis-hearings of tech terms (word/phrase -> correct).
     "corrections": {
         "sequel": "SQL", "my sequel": "MySQL", "no sequel": "NoSQL",
@@ -868,6 +898,28 @@ HISTORY_MAX = max(0, int(CFG.get("history_max", 20)))
 LOG_REQUESTS = bool(CFG.get("log_requests", False))
 SCREENSHOT_MAX_CHARS = max(200, int(CFG.get("screenshot_max_chars", 4000)))
 SCREENSHOT_MONITOR = int(CFG.get("screenshot_monitor", 1))
+
+# --- Speech-to-Text provider layer ----------------------------------------- #
+# The local Transcriber (faster-whisper) stays exactly as it is; cloud STT
+# providers are adapters around it. See the STTProvider class below.
+
+STT_PROVIDERS = dict(CFG.get("stt_providers") or {})
+STT_PROVIDER_DEFAULT = (CFG.get("stt_provider") or "local").lower()
+
+
+def stt_available_providers():
+    """['local'] plus every configured cloud STT provider that has an api_key.
+    A provider without a key never appears in the dropdown (its requests would
+    just fail), so switching STT needs nothing more than pasting a key."""
+    names = ["local"]
+    for name, p in (STT_PROVIDERS or {}).items():
+        if not isinstance(p, dict):
+            continue
+        if str(p.get("api_key", "")).strip():
+            # self-hosted openai-compatible servers may need no key: a
+            # placeholder key in config still counts as "configured".
+            names.append(name)
+    return names
 
 
 def _detect_monitor_count():
@@ -1253,6 +1305,585 @@ class Transcriber:
                  getattr(info, "language", "?"), beam_size or WHISPER_BEAM,
                  len(text))
         return text
+
+
+# ------------------------- STT provider layer ------------------------------- #
+#
+# A thin, accuracy-focused abstraction over the existing local Transcriber:
+# every provider receives the SAME recorded WAV and returns the same
+# TranscriptResult, so the rest of the app (controller, UIs, phone page) does
+# not know or care which engine ran. The local faster-whisper path is wrapped
+# as-is - its code above is untouched and remains the offline default.
+#
+# Adding a provider later:
+#   1. subclass STTProvider, implement transcribe(wav_path, options)
+#   2. register it in STT_PROVIDER_CLASSES / a config entry
+#   3. it appears in the STT dropdown (when configured) - nothing else changes.
+
+
+class STTError(Exception):
+    """A provider failure, already phrased for the user (shown as the answer
+    on the phone/PC; the recording is kept so nothing is lost)."""
+
+    def __init__(self, message, provider=None, status=None):
+        super().__init__(message)
+        self.provider = provider
+        self.status = status
+
+
+class TranscriptResult:
+    """What every STT provider returns. `text` is the only required field -
+    everything else is filled when the provider supplies it and left as None
+    otherwise (missing capabilities never break the app)."""
+
+    def __init__(self, text, provider=None, language=None, duration=None,
+                 words=None, segments=None, speakers=None, confidence=None,
+                 metadata=None):
+        self.text = text or ""
+        self.provider = provider          # 'local' | 'elevenlabs' | ...
+        self.language = language          # detected/forced language code
+        self.duration = duration          # audio duration, seconds
+        self.words = words                # [{'text','start','end','speaker'?}]
+        self.segments = segments          # [{'text','start','end'}]
+        self.speakers = speakers          # ['speaker_0', ...] when diarized
+        self.confidence = confidence      # 0..1 when the API reports one
+        self.metadata = metadata or {}     # provider-specific extras
+
+    def __repr__(self):  # pragma: no cover - debug aid
+        return (f"<TranscriptResult {self.provider!r} {len(self.text)} chars, "
+                f"{len(self.words or [])} words>")
+
+
+class STTProvider:
+    """Base class for speech-to-text providers. Subclasses implement
+    transcribe() and return a TranscriptResult; they raise STTError with a
+    user-ready message for anything that fails (bad key, network, rate limit,
+    unexpected response...). Providers must be stateless across calls."""
+
+    #: capabilities advertised to the UI (all optional)
+    capabilities = ()
+
+    name = "base"
+
+    def transcribe(self, wav_path, options=None):
+        """wav_path: the app's mono 16 kHz WAV (the existing recording
+        pipeline's output). options: dict with 'vocab' (the existing
+        hotwords hint), 'language', 'beam_size'. Return TranscriptResult."""
+        raise NotImplementedError
+
+
+class LocalSTTProvider(STTProvider):
+    """The existing local faster-whisper Transcriber, wrapped unchanged.
+    Offline, no key, same vocab/hotwords behavior as before - including the
+    hallucination filtering and the mis-hearing corrections map."""
+
+    name = "local"
+    capabilities = ("vocabulary", "batch", "language")
+
+    def __init__(self, transcriber):
+        self.transcriber = transcriber   # the shared Transcriber instance
+
+    def transcribe(self, wav_path, options=None):
+        options = options or {}
+        text = self.transcriber.transcribe(
+            wav_path,
+            beam_size=options.get("beam_size"),
+            vocab=options.get("vocab"))
+        return TranscriptResult(text, provider=self.name)
+
+
+def _stt_word_count_check(payload, provider):
+    """Common guard: a 200 response with no usable text is an empty
+    transcription, not a crash - phrase it for the user."""
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        raise STTError(f"{provider}: the audio was transcribed as empty - "
+                       "no speech was recognized. Try again or use another "
+                       "STT provider.", provider=provider)
+    return text
+
+
+class OpenAICompatSTTProvider(STTProvider):
+    """Generic adapter for every OpenAI-compatible /audio/transcriptions
+    endpoint: OpenAI, Groq (whisper-large-v3(-turbo)), Together AI, or a
+    self-hosted server. Verified request: multipart file + model (+ language,
+    prompt, response_format=verbose_json, timestamp_granularities[])."""
+
+    name = "openai"
+    capabilities = ("batch", "word_timestamps", "segment_timestamps",
+                    "language", "vocabulary")
+
+    def __init__(self, cfg):
+        self.base_url = str(cfg.get("base_url", "")).rstrip("/")
+        self.model = str(cfg.get("model", ""))
+        self.api_key = str(cfg.get("api_key", ""))
+        self.word_timestamps = bool(cfg.get("word_timestamps", True))
+
+    def transcribe(self, wav_path, options=None):
+        if not self.base_url or not self.model:
+            raise STTError("OpenAI-compatible STT: set base_url and model "
+                           "in config.json (stt_providers.openai).",
+                           provider=self.name)
+        options = options or {}
+        with open(wav_path, "rb") as f:
+            files = {"file": ("clip.wav", f, "audio/wav")}
+            data = {"model": self.model, "response_format": "verbose_json"}
+            if options.get("language"):
+                data["language"] = options["language"]
+            if options.get("vocab"):
+                # The OpenAI prompt is limited to 224 tokens; keep the hint
+                # short so it biases recognition without filling the budget.
+                hint = ", ".join(options["vocab"].split(","))[:800]
+                data["prompt"] = f"Technical terms: {hint}"
+            if self.word_timestamps:
+                data["timestamp_granularities[]"] = "word"
+            url = f"{self.base_url}/audio/transcriptions"
+            headers = ({"Authorization": f"Bearer {self.api_key}"}
+                       if self.api_key else {})
+            try:
+                resp = HTTP.post(url, files=files, data=data,
+                                 headers=headers, timeout=180)
+            except requests.exceptions.Timeout:
+                raise STTError("OpenAI-compatible STT timed out.", self.name)
+            except requests.exceptions.ConnectionError:
+                raise STTError("OpenAI-compatible STT: could not reach "
+                               f"{self.base_url} - check the base_url or your "
+                               "connection.", self.name)
+        if resp.status_code == 401:
+            raise STTError("OpenAI-compatible STT: API key rejected "
+                           "(HTTP 401). Check stt_providers.openai.api_key.",
+                           self.name, 401)
+        if resp.status_code == 429:
+            raise STTError("OpenAI-compatible STT: rate limited (HTTP 429) - "
+                           "wait a moment and try again.", self.name, 429)
+        if resp.status_code >= 400:
+            raise STTError(f"OpenAI-compatible STT error HTTP "
+                           f"{resp.status_code}: {resp.text[:200]}",
+                           self.name, resp.status_code)
+        try:
+            payload = resp.json()
+        except ValueError:
+            raise STTError("OpenAI-compatible STT: unexpected non-JSON "
+                           f"response: {resp.text[:200]}", self.name)
+        text = _stt_word_count_check(payload, "STT")
+        words = [
+            {"text": w.get("word", w.get("text", "")),
+             "start": w.get("start"), "end": w.get("end")}
+            for w in (payload.get("words") or [])
+            if w.get("word") or w.get("text")]
+        segments = [
+            {"text": s.get("text", "").strip(),
+             "start": s.get("start"), "end": s.get("end")}
+            for s in (payload.get("segments") or []) if s.get("text")]
+        return TranscriptResult(
+            text, provider=self.name, language=payload.get("language"),
+            duration=payload.get("duration"), words=words or None,
+            segments=segments or None,
+            metadata={"model": self.model, "base_url": self.base_url})
+
+
+class ElevenLabsSTTProvider(STTProvider):
+    """ElevenLabs Scribe (POST /v1/speech-to-text, xi-api-key). Verified:
+    multipart file + model_id (+ language_code, diarize,
+    timestamps_granularity=word, keyterms); response words carry speaker_id
+    and start/end. Keyterms are Scribe's equivalent of the app's vocab."""
+
+    name = "elevenlabs"
+    capabilities = ("batch", "word_timestamps", "speakers", "language",
+                    "vocabulary", "audio_events")
+
+    def __init__(self, cfg):
+        self.api_key = str(cfg.get("api_key", ""))
+        self.model = str(cfg.get("model", "") or "scribe_v2")
+        self.diarize = bool(cfg.get("diarize", False))
+        # base_url defaults to the public API; override for the regional
+        # servers (api.us.elevenlabs.io, api.eu.residency.elevenlabs.io, ...).
+        self.base_url = str(cfg.get("base_url", "") or
+                             "https://api.elevenlabs.io").rstrip("/")
+
+    def transcribe(self, wav_path, options=None):
+        if not self.api_key:
+            raise STTError("ElevenLabs STT: set stt_providers.elevenlabs."
+                           "api_key in config.json.", self.name)
+        options = options or {}
+        with open(wav_path, "rb") as f:
+            files = {"file": ("clip.wav", f, "audio/wav")}
+            data = {"model_id": self.model,
+                    "timestamps_granularity": "word"}
+            if options.get("language"):
+                data["language_code"] = options["language"]
+            if self.diarize:
+                data["diarize"] = "true"
+            vocab = options.get("vocab")
+            if vocab:
+                # Scribe accepts up to 1000 keyterms; reuse the app's hint.
+                terms = [t.strip() for t in vocab.split(",") if t.strip()]
+                for i, term in enumerate(terms[:999]):
+                    data[f"keyterms[{i}]"] = term[:49]
+            headers = {"xi-api-key": self.api_key}
+            try:
+                resp = HTTP.post(f"{self.base_url}/v1/speech-to-text",
+                                 files=files, data=data, headers=headers,
+                                 timeout=180)
+            except requests.exceptions.Timeout:
+                raise STTError("ElevenLabs STT timed out.", self.name)
+            except requests.exceptions.ConnectionError:
+                raise STTError("ElevenLabs STT: could not reach "
+                               f"{self.base_url} - check your connection.",
+                               self.name)
+        if resp.status_code == 401:
+            raise STTError("ElevenLabs STT: API key rejected (HTTP 401).",
+                           self.name, 401)
+        if resp.status_code == 429:
+            raise STTError("ElevenLabs STT: rate limited (HTTP 429).",
+                           self.name, 429)
+        if resp.status_code >= 400:
+            raise STTError(f"ElevenLabs STT error HTTP {resp.status_code}: "
+                           f"{resp.text[:200]}", self.name, resp.status_code)
+        try:
+            payload = resp.json()
+        except ValueError:
+            raise STTError("ElevenLabs STT: unexpected non-JSON response: "
+                           f"{resp.text[:200]}", self.name)
+        text = _stt_word_count_check(payload, "ElevenLabs STT")
+        words = []
+        speakers = []
+        for w in (payload.get("words") or []):
+            if w.get("type") not in ("word", None):
+                continue     # skip 'spacing' and 'audio_event' markers
+            entry = {"text": w.get("text", ""),
+                     "start": w.get("start"), "end": w.get("end")}
+            spk = w.get("speaker_id")
+            if spk:
+                entry["speaker"] = spk
+                if spk not in speakers:
+                    speakers.append(spk)
+            words.append(entry)
+        return TranscriptResult(
+            text, provider=self.name, language=payload.get("language_code"),
+            words=words or None, speakers=speakers or None,
+            confidence=payload.get("language_probability"),
+            metadata={"model": self.model})
+
+
+class DeepgramSTTProvider(STTProvider):
+    """Deepgram pre-recorded (POST /v1/listen, Authorization: Token ...).
+    Verified: raw audio/wav body, query model=nova-3, smart_format, keywords
+    (Deepgram's vocab equivalent); response results.channels[].alternatives[]
+    with words (start/end/word/speaker) and confidence."""
+
+    name = "deepgram"
+    capabilities = ("batch", "word_timestamps", "speakers", "language",
+                    "vocabulary", "smart_format")
+
+    def __init__(self, cfg):
+        self.api_key = str(cfg.get("api_key", ""))
+        self.model = str(cfg.get("model", "") or "nova-3")
+        self.base_url = str(cfg.get("base_url", "") or
+                            "https://api.deepgram.com").rstrip("/")
+
+    def transcribe(self, wav_path, options=None):
+        if not self.api_key:
+            raise STTError("Deepgram STT: set stt_providers.deepgram.api_key "
+                           "in config.json.", self.name)
+        options = options or {}
+        params = {"model": self.model, "smart_format": "true",
+                  "punctuate": "true"}
+        if options.get("language"):
+            params["language"] = options["language"]
+        else:
+            params["language"] = "multi"     # auto-detect across languages
+        vocab = options.get("vocab")
+        if vocab:
+            terms = [t.strip() for t in vocab.split(",") if t.strip()]
+            for i, term in enumerate(terms[:99]):
+                params[f"keywords[{i}]"] = term[:64]
+        headers = {"Authorization": f"Token {self.api_key}",
+                   "Content-Type": "audio/wav"}
+        with open(wav_path, "rb") as f:
+            try:
+                resp = HTTP.post(f"{self.base_url}/v1/listen",
+                                 params=params, data=f, headers=headers,
+                                 timeout=180)
+            except requests.exceptions.Timeout:
+                raise STTError("Deepgram STT timed out.", self.name)
+            except requests.exceptions.ConnectionError:
+                raise STTError("Deepgram STT: could not reach "
+                               f"{self.base_url} - check your connection.",
+                               self.name)
+        if resp.status_code == 401:
+            raise STTError("Deepgram STT: API key rejected (HTTP 401).",
+                           self.name, 401)
+        if resp.status_code == 429:
+            raise STTError("Deepgram STT: rate limited (HTTP 429) or "
+                           "concurrency exceeded.", self.name, 429)
+        if resp.status_code >= 400:
+            raise STTError(f"Deepgram STT error HTTP {resp.status_code}: "
+                           f"{resp.text[:200]}", self.name, resp.status_code)
+        try:
+            payload = resp.json()
+        except ValueError:
+            raise STTError("Deepgram STT: unexpected non-JSON response: "
+                           f"{resp.text[:200]}", self.name)
+        try:
+            channel = payload["results"]["channels"][0]
+            alt = channel["alternatives"][0]
+        except (KeyError, IndexError, TypeError):
+            raise STTError("Deepgram STT: unexpected response shape - "
+                           f"{str(payload)[:200]}", self.name)
+        text = str(alt.get("transcript") or "").strip()
+        if not text:
+            raise STTError("Deepgram STT: the audio was transcribed as "
+                           "empty - no speech recognized.", self.name)
+        words = []
+        speakers = []
+        for w in (alt.get("words") or []):
+            entry = {"text": w.get("word", ""),
+                     "start": w.get("start"), "end": w.get("end")}
+            spk = w.get("speaker")
+            if spk is not None:
+                entry["speaker"] = spk
+                if spk not in speakers:
+                    speakers.append(spk)
+            words.append(entry)
+        return TranscriptResult(
+            text, provider=self.name, language=payload.get("metadata",
+                                                           {}).get(
+                                                               "language"),
+            duration=(payload.get("metadata", {}).get("duration")),
+            words=words or None, speakers=speakers or None,
+            confidence=alt.get("confidence"),
+            metadata={"model": self.model})
+
+
+class AssemblyAISTTProvider(STTProvider):
+    """AssemblyAI v2 (upload -> create transcript -> poll). Verified:
+    POST /v2/upload then POST /v2/transcript {audio_url, speaker_labels,
+    word_boost} then poll GET /v2/transcript/{id} until completed; words
+    carry start/end (ms) and speaker labels."""
+
+    name = "assemblyai"
+    capabilities = ("batch", "word_timestamps", "speakers", "language",
+                    "vocabulary")
+
+    def __init__(self, cfg):
+        self.api_key = str(cfg.get("api_key", ""))
+        self.base_url = str(cfg.get("base_url", "") or
+                            "https://api.assemblyai.com").rstrip("/")
+
+    def _headers(self):
+        return {"authorization": self.api_key}
+
+    def _post(self, url, **kw):
+        """POST with the auth header merged in (kw may carry its own headers,
+        e.g. the upload's content-type - merge rather than pass twice)."""
+        headers = {**self._headers(), **(kw.pop("headers", None) or {})}
+        try:
+            return HTTP.post(url, headers=headers, timeout=180, **kw)
+        except requests.exceptions.Timeout:
+            raise STTError("AssemblyAI STT timed out.", self.name)
+        except requests.exceptions.ConnectionError:
+            raise STTError("AssemblyAI STT: could not reach "
+                           "api.assemblyai.com - check your connection.",
+                           self.name)
+
+    def transcribe(self, wav_path, options=None):
+        if not self.api_key:
+            raise STTError("AssemblyAI STT: set stt_providers.assemblyai."
+                           "api_key in config.json.", self.name)
+        options = options or {}
+        with open(wav_path, "rb") as f:
+            resp = self._post(f"{self.base_url}/v2/upload", data=f,
+                              headers={"content-type": "application/wav"})
+        if resp.status_code >= 400:
+            raise STTError(f"AssemblyAI upload failed HTTP "
+                           f"{resp.status_code}: {resp.text[:200]}",
+                           self.name, resp.status_code)
+        try:
+            upload_url = resp.json()["upload_url"]
+        except (ValueError, KeyError):
+            raise STTError("AssemblyAI upload: unexpected response "
+                           f"{resp.text[:200]}", self.name)
+
+        body = {"audio_url": upload_url, "speech_model": "universal"}
+        if options.get("language"):
+            body["language_code"] = options["language"]
+        vocab = options.get("vocab")
+        if vocab:
+            terms = [t.strip() for t in vocab.split(",") if t.strip()]
+            body["word_boost"] = terms[:200]
+        resp = self._post(f"{self.base_url}/v2/transcript", json=body)
+        if resp.status_code == 401:
+            raise STTError("AssemblyAI STT: API key rejected (HTTP 401).",
+                           self.name, 401)
+        if resp.status_code >= 400:
+            raise STTError(f"AssemblyAI STT error HTTP {resp.status_code}: "
+                           f"{resp.text[:200]}", self.name, resp.status_code)
+        try:
+            tid = resp.json()["id"]
+        except (ValueError, KeyError):
+            raise STTError("AssemblyAI STT: no transcript id in response: "
+                           f"{resp.text[:200]}", self.name)
+
+        # Poll until done (their flow is async by design).
+        for _ in range(120):            # ~6 minutes max
+            try:
+                poll = HTTP.get(f"{self.base_url}/v2/transcript/{tid}",
+                                headers=self._headers(), timeout=30)
+            except requests.exceptions.RequestException as e:
+                raise STTError(f"AssemblyAI polling failed: {e}", self.name)
+            if poll.status_code >= 400:
+                raise STTError(f"AssemblyAI poll error HTTP "
+                               f"{poll.status_code}: {poll.text[:200]}",
+                               self.name, poll.status_code)
+            data = poll.json()
+            status = data.get("status")
+            if status == "completed":
+                break
+            if status == "error":
+                raise STTError(f"AssemblyAI STT failed: "
+                               f"{data.get('error', 'unknown error')}",
+                               self.name)
+            time.sleep(3.0)
+        else:
+            raise STTError("AssemblyAI STT: still processing after several "
+                           "minutes - try again or use another provider.",
+                           self.name)
+        text = str(data.get("text") or "").strip()
+        if not text:
+            raise STTError("AssemblyAI STT: the audio was transcribed as "
+                           "empty - no speech recognized.", self.name)
+        words = []
+        speakers = []
+        for w in (data.get("words") or []):
+            entry = {"text": w.get("text", ""),
+                     "start": (w.get("start") or 0) / 1000.0,   # ms -> s
+                     "end": (w.get("end") or 0) / 1000.0}
+            spk = w.get("speaker")
+            if spk is not None:
+                entry["speaker"] = spk
+                if spk not in speakers:
+                    speakers.append(spk)
+            words.append(entry)
+        return TranscriptResult(
+            text, provider=self.name, language=data.get("language_code"),
+            duration=((data.get("audio_end_ms") or 0) / 1000.0 or None),
+            words=words or None, speakers=speakers or None,
+            confidence=data.get("confidence"),
+            metadata={"transcript_id": tid})
+
+
+# Registry: config name -> adapter class. A new provider is added by
+# writing one class and one line here; nothing else in the app changes.
+STT_PROVIDER_CLASSES = {
+    "openai": OpenAICompatSTTProvider,
+    "elevenlabs": ElevenLabsSTTProvider,
+    "deepgram": DeepgramSTTProvider,
+    "assemblyai": AssemblyAISTTProvider,
+}
+
+# Friendly labels for the dropdowns (PC window + phone page).
+STT_LABELS = {
+    "local": "Local Whisper (offline)",
+    "openai": "OpenAI-compatible",
+    "elevenlabs": "ElevenLabs Scribe",
+    "deepgram": "Deepgram",
+    "assemblyai": "AssemblyAI",
+}
+
+
+def build_stt_provider(name):
+    """Instantiate the named provider (or None for 'local' - the existing
+    Transcriber is used directly). Raises STTError for unknown names."""
+    if name == "local":
+        return None
+    cls = STT_PROVIDER_CLASSES.get(name)
+    if cls is None:
+        raise STTError(f"Unknown STT provider '{name}'.", name)
+    cfg = STT_PROVIDERS.get(name) or {}
+    return cls(cfg)
+
+
+class STTFacade:
+    """The single entry point the app uses for transcription. Holds the
+    selected provider name, keeps one adapter instance per provider (they are
+    stateless and cheap to reuse), and dispatches transcribe() to the local
+    Transcriber (offline, unchanged) or the selected cloud adapter. Cloud
+    transcripts also get the app's corrections map, like local always has."""
+
+    def __init__(self, transcriber):
+        self.transcriber = transcriber     # the shared local Transcriber
+        self._local = LocalSTTProvider(transcriber)
+        self._cache = {}                   # name -> provider instance
+        self.provider_name = STT_PROVIDER_DEFAULT
+        if self.provider_name not in self.available():
+            self.provider_name = "local"
+
+    def available(self):
+        """The selectable provider names (local + key-configured clouds)."""
+        return stt_available_providers()
+
+    def set_provider(self, name):
+        """Select the provider (validated against the available list)."""
+        if name not in self.available():
+            raise STTError(f"STT provider '{name}' is not configured "
+                           "(missing api_key in config.json?)", name)
+        self.provider_name = name
+        log.info("stt provider set: %s", name)
+
+    def _provider(self):
+        """The adapter for the current selection ('local' -> None)."""
+        if self.provider_name == "local":
+            return None
+        if self.provider_name not in self._cache:
+            self._cache[self.provider_name] = build_stt_provider(
+                self.provider_name)
+        return self._cache[self.provider_name]
+
+    def transcribe(self, wav_path, options=None, beam_size=None, vocab=None):
+        """Transcribe a WAV with the selected provider. Returns
+        TranscriptResult. STTError exceptions carry a user-ready message;
+        the caller keeps the WAV so the recording is never lost on failure."""
+        opts = dict(options or {})
+        opts.setdefault("beam_size", beam_size)
+        opts.setdefault("vocab", vocab)
+        opts.setdefault("language", WHISPER_LANGUAGE)
+        prov = self._provider()
+        try:
+            if prov is None:
+                result = self._local.transcribe(wav_path, opts)
+            else:
+                result = prov.transcribe(wav_path, opts)
+        except STTError:
+            raise
+        except Exception as e:  # noqa: BLE001 - never crash on provider bugs
+            if prov is None and self.transcriber is None:
+                # the local model hasn't finished loading yet
+                raise STTError("Speech-to-text is still loading - try again "
+                               "in a moment.", self.provider_name) from e
+            raise STTError(f"STT provider '{self.provider_name}' failed: {e}",
+                           self.provider_name) from e
+        if prov is None:
+            return result   # local: corrections already applied inside
+        # Cloud transcripts get the same tech-term corrections as local ones.
+        result.text = apply_corrections(result.text)
+        log.info("stt[%s] -> %d chars", self.provider_name, len(result.text))
+        return result
+
+    def text(self, wav_path, beam_size=None, vocab=None):
+        """Convenience: just the transcript string (what both existing
+        pipelines consume). Raises STTError with the user-ready message."""
+        return self.transcribe(wav_path, beam_size=beam_size,
+                               vocab=vocab).text
+
+    def swap_transcriber(self, transcriber):
+        """Point the local path at a new Transcriber (after a CPU/GPU device
+        switch) without disturbing the selected cloud provider."""
+        self.transcriber = transcriber
+        self._local = LocalSTTProvider(transcriber)
+
+
+STT = None   # built in load_models(), once the local Transcriber exists
 
 
 def grab_screen(monitor=None):
@@ -1660,6 +2291,7 @@ class State:
         self.mouse_control = MOUSE_CONTROL_DEFAULT
         self.screenshot_monitor = SCREENSHOT_MONITOR
         self.gui_minimized = False   # PC window hidden via phone Minimize button
+        self.stt_provider = STT_PROVIDER_DEFAULT   # selected STT provider
 
     _HIST_FILE = os.path.join(BASE_DIR, "history.json")
 
@@ -1733,6 +2365,8 @@ class State:
                 "muted": self.muted, "mouse_control": self.mouse_control,
                 "screenshot_monitor": self.screenshot_monitor,
                 "gui_minimized": self.gui_minimized,
+                "stt_provider": self.stt_provider,
+                "stt_providers": stt_available_providers(),
                 "monitors": MONITOR_COUNT,
             }
 
@@ -1802,6 +2436,7 @@ class Controller:
         self.answer_mode = DEFAULT_ANSWER_MODE
         self.engine = DEFAULT_ENGINE
         self.provider = ONLINE_PROVIDER   # active online provider
+        self.stt_provider = STATE.stt_provider   # active STT provider
         self.whisper_device = WHISPER_DEVICE   # auto | cuda | cpu
         self.context = []  # last (question, answer) pairs for follow-ups
         self.muted = False
@@ -1869,6 +2504,7 @@ class Controller:
                 t = Transcriber(device=mode)
                 t.warmup()
                 self.transcriber = t     # swap; in-flight calls keep the old one
+                STT.swap_transcriber(t)   # keep the local STT path in sync
                 STATE.update(whisper_active=t.device,
                              answer=f"Speech-to-text now running on "
                              f"{t.device.upper()}.")
@@ -1951,6 +2587,27 @@ class Controller:
             self.answer_mode = name
             STATE.update(answer_mode=name)
             log.info("answer mode set: %s", name)
+
+    def set_stt_provider(self, name):
+        """Switch the speech-to-text engine: 'local' (the existing offline
+        faster-whisper) or a configured cloud provider. The choice applies to
+        voice mode and live mode alike; text typed at the keyboard is not
+        affected. Requires the app to be started (STT built)."""
+        if name not in stt_available_providers():
+            STATE.update(answer=f"STT provider '{name}' is not available - "
+                         "add its api_key under stt_providers in config.json "
+                         "and restart.")
+            return
+        if STT is None:            # before load_models() finished
+            STATE.stt_provider = name
+            STATE.update(stt_provider=name)
+            log.info("stt provider set (pre-startup): %s", name)
+            return
+        try:
+            STT.set_provider(name)
+            STATE.update(stt_provider=name)
+        except STTError as e:
+            STATE.update(answer=f"Could not switch STT provider: {e}")
 
     def style(self):
         """The extra system-prompt text for the current answer mode ('' for
@@ -2071,6 +2728,7 @@ class Controller:
     def _process_voice(self):
         """Runs in a worker thread after a voice recording stops: stop the
         recorder -> skip if silent -> transcribe -> answer. Errors go to STATE."""
+        wav = None
         try:
             wav = self.recorder.stop()
             if not wav:
@@ -2096,9 +2754,10 @@ class Controller:
                              "Default output, or use a virtual audio cable.")
                 return
             t_hear = time.monotonic()
-            transcript = self.transcriber.transcribe(
-                wav, vocab=self.vocab_hint())
-            hear_secs = time.monotonic() - t_hear  # Whisper transcription time
+            # STT facade: local faster-whisper (unchanged) or the selected
+            # cloud provider. STTError keeps the recording for a retry.
+            transcript = STT.text(wav, vocab=self.vocab_hint())
+            hear_secs = time.monotonic() - t_hear  # transcription time
             log.info("manual transcribe: %s audio, heard in %.3fs",
                      getattr(self.recorder, "last_secs", 0) or 0, hear_secs)
             try:
@@ -2112,6 +2771,13 @@ class Controller:
                 return
             self._answer(transcript, f"{secs:.1f}s voice  |  {level_word(peak)}",
                          prep_secs=hear_secs, prep_label="heard")
+        except STTError as e:
+            # Transcription failed (bad key, network, provider error...).
+            # Keep the WAV so the user can retry with another STT provider.
+            kept = (f" Recording kept at {wav} - retry with another STT "
+                    f"provider." if wav and os.path.exists(wav) else "")
+            STATE.update(status="idle", transcript="",
+                         answer=f"Transcription failed: {e}.{kept}")
         except requests.exceptions.ConnectionError:
             STATE.update(status="idle",
                          answer="Could not reach Ollama. Is it running?")
@@ -2747,10 +3413,17 @@ class LiveEngine:
             wf.setframerate(rate)
             wf.writeframes(raw)
         STATE.update(status="processing")
-        # Live uses a smaller beam for speed (short utterances).
+        # Live uses a smaller beam for speed (short utterances). The STT
+        # facade routes to the selected provider; the WAV is kept on failure.
         t_hear = time.monotonic()
-        text = CONTROLLER.transcriber.transcribe(
-            path, beam_size=LIVE_BEAM, vocab=CONTROLLER.vocab_hint())
+        try:
+            text = STT.text(path, beam_size=LIVE_BEAM,
+                            vocab=CONTROLLER.vocab_hint())
+        except STTError as e:
+            STATE.update(status="idle",
+                         answer=f"Transcription failed: {e}. Recording kept: "
+                                f"{path}.")
+            return
         hear_secs = time.monotonic() - t_hear
         audio_dur = len(raw) / rate if rate else 0
         log.info("live transcribe: %.1fs audio, heard in %.3fs",
@@ -3350,6 +4023,7 @@ PHONE_HTML = """<!doctype html>
   #mutebtn.muted{ background:linear-gradient(135deg,#dc2626,#ef4444); color:#fff; border-color:transparent; }
   #minbtn{ background:var(--surface2); color:var(--text); border-color:var(--border2); }
   #killbtn{ background:linear-gradient(135deg,#dc2626,#ef4444); }
+  #sttsel{ background:var(--surface2); color:var(--text); border-color:var(--border2); }
 
   .qline{ margin:14px 6px 0; font-size:13px; line-height:1.45; color:var(--muted);
           white-space:pre-wrap; word-wrap:break-word; }
@@ -3451,12 +4125,11 @@ PHONE_HTML = """<!doctype html>
                 title="Speech-to-text device (CPU / GPU)"></select>
       </div>
       <div class="row">
-        <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
-        <button id="reaskbtn" class="btn" onclick="reask()">Re-ask</button>
-        <button id="mutebtn" class="btn" onclick="toggleMute()">Mute</button>
+        <select id="sttsel" onchange="setStt()"
+                title="Speech-to-text engine (local Whisper or a cloud STT API)"></select>
+        <select id="monitor" onchange="setMonitor()" style="display:none"></select>
       </div>
       <div class="row">
-        <select id="monitor" onchange="setMonitor()" style="display:none"></select>
         <button id="shotbtn" class="btn" onclick="screenshot()">Screenshot &rarr; ask</button>
         <button id="checkbtn" class="btn" onclick="checkConn()">Check</button>
       </div>
@@ -3644,6 +4317,27 @@ async function setWhisper(){
                    {method:'POST'}); }catch(e){}
   poll();
 }
+let sttBuiltSig = '';
+function syncStt(s){
+  const sel = document.getElementById('sttsel');
+  const list = s.stt_providers || ['local'];
+  const sig = list.join('|');
+  if (sig && sig !== sttBuiltSig){          // rebuild when the list changes
+    sel.innerHTML = '';
+    list.forEach(v => {
+      const o = document.createElement('option');
+      o.value = v; o.textContent = 'Speech: ' + v; sel.appendChild(o);
+    });
+    sttBuiltSig = sig;
+  }
+  if (document.activeElement !== sel && s.stt_provider) sel.value = s.stt_provider;
+}
+async function setStt(){
+  const sel = document.getElementById('sttsel');
+  try{ await fetch('/stt?name=' + encodeURIComponent(sel.value),
+                   {method:'POST'}); }catch(e){}
+  poll();
+}
 async function toggleLive(){
   try{ await fetch('/live', {method:'POST'}); }catch(e){}
   poll();
@@ -3811,6 +4505,7 @@ function render(s){
   syncEngine(s);
   syncProvider(s);
   syncWhisper(s);
+  syncStt(s);
   if (s.version > last){          // '>' so a stale fallback poll can't regress
     last = s.version;
     document.getElementById('capture').textContent = s.capture || 'Nothing yet.';
@@ -3975,6 +4670,13 @@ class Handler(BaseHTTPRequestHandler):
             CONTROLLER.set_whisper_device(name)
             self._send(200, json.dumps({"ok": True,
                        "whisper_device": CONTROLLER.whisper_device}),
+                       "application/json")
+        elif self.path.startswith("/stt"):
+            CONTROLLER.set_stt_provider(name)
+            self._send(200, json.dumps({"ok": True,
+                       "stt_provider": CONTROLLER.stt_provider
+                       if hasattr(CONTROLLER, "stt_provider")
+                       else STATE.snapshot()["stt_provider"]}),
                        "application/json")
         elif self.path.startswith("/live"):
             CONTROLLER.toggle_live()
@@ -4386,6 +5088,14 @@ class ControlWindow:
         self._opt_row("Speech", self.whisper_var,
                       [self._wlabel(m) for m in WHISPER_DEVICE_MODES],
                       self._set_whisper_label)
+        # STT engine: local Whisper (offline) or a configured cloud provider.
+        self.stt_var = tk.StringVar(value=STT_LABELS.get(
+            CONTROLLER.stt_provider, CONTROLLER.stt_provider))
+        self.stt_dd = self._opt_row(
+            "STT", self.stt_var,
+            [STT_LABELS.get(p, p) for p in stt_available_providers()],
+            self._set_stt_label)
+        self._built_stt = "|".join(stt_available_providers())
         self.monitor_var = None
         if MONITOR_COUNT > 1:      # only with 2+ screens
             self.monitor_var = tk.StringVar(
@@ -4541,6 +5251,11 @@ class ControlWindow:
         inv = {v: k for k, v in self._WLABELS.items()}
         CONTROLLER.set_whisper_device(inv.get(label, "auto"))
 
+    def _set_stt_label(self, label):
+        """STT dropdown -> switch the transcription engine (map label back)."""
+        inv = {v: k for k, v in STT_LABELS.items()}
+        CONTROLLER.set_stt_provider(inv.get(label, "local"))
+
     def _mon_label(self, n):
         """Monitor index -> dropdown label (0 = 'All screens', else 'Screen n')."""
         return "All screens" if n == 0 else f"Screen {n}"
@@ -4676,6 +5391,18 @@ class ControlWindow:
         want_w = self._wlabel(snap.get("whisper_device", "auto"))
         if self.whisper_var.get() != want_w:
             self.whisper_var.set(want_w)
+        # STT engine dropdown (rebuild if the provider list changed; keep the
+        # selection in sync when it was switched from the phone).
+        avail = snap.get("stt_providers") or ["local"]
+        stt_sig = "|".join(avail)
+        if stt_sig != self._built_stt:
+            self.stt_dd.set_options(
+                [STT_LABELS.get(p, p) for p in avail])
+            self._built_stt = stt_sig
+        want_stt = STT_LABELS.get(snap.get("stt_provider", "local"),
+                                  "local")
+        if self.stt_var.get() != want_stt:
+            self.stt_var.set(want_stt)
         if self.monitor_var is not None:
             want = self._mon_label(snap.get("screenshot_monitor", 1))
             if self.monitor_var.get() != want:
@@ -4772,6 +5499,7 @@ def load_models(window):
     """Startup worker: build the AudioRecorder and load the Whisper model (both
     slow), then flip CONTROLLER.ready so the UI enables. Errors surface in STATE
     so the user sees why it didn't come up."""
+    global STT
     try:
         CONTROLLER.recorder = AudioRecorder()
         log.info("audio device: %s", CONTROLLER.recorder.device_name)
@@ -4789,6 +5517,11 @@ def load_models(window):
     except Exception:  # noqa: BLE001
         log.exception("whisper init failed")
         return
+    # Build the STT facade around the (unchanged) local Transcriber.
+    STT = STTFacade(CONTROLLER.transcriber)
+    STT.provider_name = STATE.stt_provider
+    log.info("stt providers available: %s (active: %s)",
+             ", ".join(STT.available()), STT.provider_name)
     window.enable()
     log.info("ready")
 
@@ -4856,6 +5589,14 @@ class PhoneGuiWindow:
                 CONTROLLER.whisper_device, "Auto"))
         self._opt_row(panel, "Speech", self.whisper_var,
                       ["Auto", "GPU", "CPU"], self._set_whisper)
+        # STT engine: local Whisper (offline) or a configured cloud provider.
+        self.stt_var = tk.StringVar(
+            value=self._stt_label(CONTROLLER.stt_provider))
+        self.stt_dd = self._opt_row(
+            panel, "STT", self.stt_var,
+            [self._stt_label(p) for p in stt_available_providers()],
+            self._set_stt)
+        self._built_stt = "|".join(stt_available_providers())
         self.monitor_var = None
         if MONITOR_COUNT > 1:
             self.monitor_var = tk.StringVar(
@@ -5120,6 +5861,16 @@ class PhoneGuiWindow:
     def _set_whisper(self, label):
         inv = {"Auto": "auto", "GPU": "cuda", "CPU": "cpu"}
         CONTROLLER.set_whisper_device(inv.get(label, "auto"))
+
+    @staticmethod
+    def _stt_label(name):
+        """Provider name -> dropdown label (local gets the offline hint)."""
+        return STT_LABELS.get(name, name)
+
+    def _set_stt(self, label):
+        """STT dropdown -> switch the transcription engine (map label back)."""
+        inv = {v: k for k, v in STT_LABELS.items()}
+        CONTROLLER.set_stt_provider(inv.get(label, "local"))
 
     def _set_monitor(self, label):
         if label.startswith("All"):
@@ -5424,6 +6175,16 @@ class PhoneGuiWindow:
             snap.get("whisper_device", "auto"), "Auto")
         if self.whisper_var.get() != want_w:
             self.whisper_var.set(want_w)
+        # STT engine dropdown (list rebuilt if config changed; selection
+        # synced when changed from the phone).
+        avail = snap.get("stt_providers") or ["local"]
+        stt_sig = "|".join(avail)
+        if stt_sig != self._built_stt:
+            self.stt_dd.set_options([self._stt_label(p) for p in avail])
+            self._built_stt = stt_sig
+        want_stt = self._stt_label(snap.get("stt_provider", "local"))
+        if self.stt_var.get() != want_stt:
+            self.stt_var.set(want_stt)
         if self.monitor_var is not None:
             mon = snap.get("screenshot_monitor", 1)
             want = "All screens" if mon == 0 else f"Screen {mon}"

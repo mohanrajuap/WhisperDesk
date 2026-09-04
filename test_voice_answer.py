@@ -2081,5 +2081,436 @@ class TestVoiceDoubleTap(unittest.TestCase):
             self.kc._voice_release(None)
 
 
+def _tiny_wav(path, seconds=0.05):
+    """Write a minimal valid mono 16 kHz WAV for the STT tests."""
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x01\x00" * int(16000 * seconds))
+    return path
+
+
+class TestSTTLocalAndSelection(unittest.TestCase):
+    """The local provider wraps the existing Transcriber unchanged, and only
+    configured providers are selectable."""
+
+    def test_local_routes_through_existing_transcriber(self):
+        calls = []
+
+        class FakeTr:
+            def transcribe(self, path, beam_size=None, vocab=None):
+                calls.append((path, beam_size, vocab))
+                return "hello from whisper"
+
+        f = va.STTFacade(FakeTr())
+        out = f.text("x.wav", beam_size=1, vocab="SQL, kubectl")
+        self.assertEqual(out, "hello from whisper")
+        self.assertEqual(calls, [("x.wav", 1, "SQL, kubectl")])
+
+    def test_local_before_load_is_a_friendly_error(self):
+        f = va.STTFacade(None)
+        with self.assertRaises(va.STTError):
+            f.text("x.wav")
+
+    def test_only_configured_providers_are_available(self):
+        saved = {k: dict(v) for k, v in va.STT_PROVIDERS.items()}
+        try:
+            self.assertEqual(va.stt_available_providers(), ["local"])
+            va.STT_PROVIDERS["deepgram"] = {"api_key": "k", "model": "nova-3"}
+            self.assertIn("deepgram", va.stt_available_providers())
+            va.STT_PROVIDERS["deepgram"] = {"api_key": "", "model": "nova-3"}
+            self.assertEqual(va.stt_available_providers(), ["local"])
+        finally:
+            va.STT_PROVIDERS.clear()
+            va.STT_PROVIDERS.update(saved)
+
+    def test_unconfigured_switch_is_refused_with_message(self):
+        va.CONTROLLER.set_stt_provider("deepgram")
+        snap = va.STATE.snapshot()
+        self.assertEqual(snap["stt_provider"], "local")   # unchanged
+        self.assertIn("not available", snap["answer"])
+
+    def test_snapshot_exposes_stt_fields(self):
+        snap = va.STATE.snapshot()
+        self.assertIn("stt_provider", snap)
+        self.assertIn("local", snap["stt_providers"])
+
+
+class FakeOpenAIStt(BaseHTTPRequestHandler):
+    """Mimics an OpenAI-compatible /audio/transcriptions endpoint."""
+    captured = {}
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        FakeOpenAIStt.captured = {"path": self.path,
+                                  "auth": self.headers.get("Authorization"),
+                                  "body": self.rfile.read(n)}
+        if FakeOpenAIStt.reply_status != 200:
+            body = b'{"error": "bad key"}'
+            self.send_response(FakeOpenAIStt.reply_status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        payload = json.dumps({
+            "task": "transcribe", "language": "english", "duration": 1.2,
+            "text": FakeOpenAIStt.text,
+            "segments": [{"id": 0, "start": 0.0, "end": 1.0,
+                          "text": " " + FakeOpenAIStt.text}],
+            "words": [{"word": "Hello", "start": 0.0, "end": 0.5},
+                      {"word": "world", "start": 0.5, "end": 1.0}],
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    reply_status = 200
+    text = "Hello world"
+
+
+class TestOpenAICompatSTT(unittest.TestCase):
+    def setUp(self):
+        self.wav = _tiny_wav(os.path.join(HERE, "_test_stt_clip.wav"))
+        self.srv, url = serve(FakeOpenAIStt)
+        self.prov = va.OpenAICompatSTTProvider(
+            {"base_url": url, "model": "whisper-large-v3-turbo",
+             "api_key": "test-key", "word_timestamps": True})
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        os.remove(self.wav)
+
+    def test_request_format_and_mapping(self):
+        res = self.prov.transcribe(self.wav, {"vocab": "SQL, kubectl",
+                                             "language": "en"})
+        c = FakeOpenAIStt.captured
+        self.assertEqual(c["auth"], "Bearer test-key")
+        self.assertTrue(c["path"].endswith("/audio/transcriptions"))
+        self.assertIn(b'name="model"', c["body"])
+        self.assertIn(b"whisper-large-v3-turbo", c["body"])
+        self.assertIn(b"response_format", c["body"])
+        self.assertIn(b"verbose_json", c["body"])
+        self.assertIn(b"SQL", c["body"])          # vocab -> prompt
+        self.assertIn(b'name="file"; filename="clip.wav"', c["body"])
+        # mapped result
+        self.assertEqual(res.text, "Hello world")
+        self.assertEqual(res.provider, "openai")
+        self.assertEqual(res.language, "english")
+        self.assertEqual(res.duration, 1.2)
+        self.assertEqual(res.words[0]["text"], "Hello")
+        self.assertEqual(res.segments[0]["start"], 0.0)
+        self.assertEqual(res.metadata["model"], "whisper-large-v3-turbo")
+
+    def test_corrections_apply_to_cloud_transcripts(self):
+        """Corrections run in the FACADE (uniformly for every cloud provider),
+        not in the raw adapter - so route through the facade."""
+        FakeOpenAIStt.text = "check the get hub repo"
+        try:
+            f = va.STTFacade(None)
+            f.provider_name = "openai"
+            f._cache["openai"] = self.prov   # facade reuses the real adapter
+            out = f.text(self.wav)
+            self.assertEqual(out, "check the GitHub repo")
+        finally:
+            FakeOpenAIStt.text = "Hello world"
+
+    def test_rejected_key_maps_to_friendly_error(self):
+        FakeOpenAIStt.reply_status = 401
+        try:
+            with self.assertRaises(va.STTError) as cm:
+                self.prov.transcribe(self.wav, {})
+            self.assertIn("API key rejected", str(cm.exception))
+        finally:
+            FakeOpenAIStt.reply_status = 200
+
+    def test_empty_transcript_maps_to_friendly_error(self):
+        FakeOpenAIStt.text = ""
+        try:
+            with self.assertRaises(va.STTError) as cm:
+                self.prov.transcribe(self.wav, {})
+            self.assertIn("empty", str(cm.exception))
+        finally:
+            FakeOpenAIStt.text = "Hello world"
+
+
+class FakeElevenStt(BaseHTTPRequestHandler):
+    captured = {}
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        FakeElevenStt.captured = {"key": self.headers.get("xi-api-key"),
+                                  "body": self.rfile.read(n)}
+        payload = json.dumps({
+            "language_code": "eng", "language_probability": 0.98,
+            "text": "Hello there",
+            "words": [
+                {"text": "Hello", "start": 0.1, "end": 0.3, "type": "word",
+                 "speaker_id": "speaker_0"},
+                {"text": " ", "type": "spacing"},
+                {"text": "there", "start": 0.4, "end": 0.6, "type": "word",
+                 "speaker_id": "speaker_1"},
+            ],
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class TestElevenLabsSTT(unittest.TestCase):
+    def setUp(self):
+        self.wav = _tiny_wav(os.path.join(HERE, "_test_stt_clip.wav"))
+        self.srv, url = serve(FakeElevenStt)
+        self.prov = va.ElevenLabsSTTProvider(
+            {"api_key": "xi-key", "model": "scribe_v2", "diarize": True,
+             "base_url": url})
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        os.remove(self.wav)
+
+    def test_request_format_diarization_and_speakers(self):
+        res = self.prov.transcribe(self.wav, {"vocab": "SWIFT, MT103",
+                                             "language": "en"})
+        c = FakeElevenStt.captured
+        self.assertEqual(c["key"], "xi-key")
+        self.assertIn(b"scribe_v2", c["body"])
+        self.assertIn(b"timestamps_granularity", c["body"])
+        self.assertIn(b"name=\"diarize\"", c["body"])
+        self.assertIn(b"keyterms[0]", c["body"])
+        self.assertIn(b"SWIFT", c["body"])
+        # mapped result: spacing skipped, both speakers collected
+        self.assertEqual(res.text, "Hello there")
+        self.assertEqual(len(res.words), 2)
+        self.assertEqual(res.words[1]["speaker"], "speaker_1")
+        self.assertEqual(res.speakers, ["speaker_0", "speaker_1"])
+        self.assertEqual(res.confidence, 0.98)
+
+    def test_missing_key_is_a_friendly_error(self):
+        prov = va.ElevenLabsSTTProvider({"api_key": "", "model": "scribe_v2"})
+        with self.assertRaises(va.STTError) as cm:
+            prov.transcribe(self.wav, {})
+        self.assertIn("api_key", str(cm.exception))
+
+
+class FakeDeepgramStt(BaseHTTPRequestHandler):
+    captured = {}
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        FakeDeepgramStt.captured = {
+            "auth": self.headers.get("Authorization"),
+            "query": self.path,
+            "body": self.rfile.read(n)}
+        payload = json.dumps({
+            "metadata": {"duration": 2.0, "language": "en"},
+            "results": {"channels": [{
+                "detected_language": "en",
+                "alternatives": [{
+                    "transcript": "SELECT star FROM users",
+                    "confidence": 0.93,
+                    "words": [{"word": "SELECT", "start": 0.0, "end": 0.4,
+                               "speaker": 0},
+                              {"word": "star", "start": 0.5, "end": 0.7}],
+                }]}]},
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class TestDeepgramSTT(unittest.TestCase):
+    def setUp(self):
+        self.wav = _tiny_wav(os.path.join(HERE, "_test_stt_clip.wav"))
+        with open(self.wav, "rb") as f:
+            self.wav_bytes = f.read()
+        self.srv, url = serve(FakeDeepgramStt)
+        self.prov = va.DeepgramSTTProvider(
+            {"api_key": "dg-key", "model": "nova-3", "base_url": url})
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        os.remove(self.wav)
+
+    def test_request_format_and_mapping(self):
+        res = self.prov.transcribe(self.wav, {"vocab": "kubectl, pod",
+                                              "language": "en"})
+        c = FakeDeepgramStt.captured
+        self.assertEqual(c["auth"], "Token dg-key")
+        self.assertIn("/v1/listen", c["query"])
+        self.assertIn("model=nova-3", c["query"])
+        self.assertIn("smart_format=true", c["query"])
+        # keywords[0]/... are sent percent-encoded in the query string
+        self.assertIn("keywords%5B0%5D=kubectl", c["query"])
+        self.assertIn("kubectl", c["query"])
+        self.assertEqual(c["body"], self.wav_bytes)   # raw WAV, not multipart
+        self.assertEqual(res.text, "SELECT star FROM users")
+        self.assertEqual(res.confidence, 0.93)
+        self.assertEqual(res.words[0]["speaker"], 0)
+        self.assertEqual(res.speakers, [0])
+        self.assertEqual(res.duration, 2.0)
+
+
+class FakeAssemblyStt(BaseHTTPRequestHandler):
+    captured = {"polls": 0}
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj, status=200):
+        payload = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(n)
+        auth = self.headers.get("authorization")
+        if self.path.endswith("/v2/upload"):
+            FakeAssemblyStt.captured["upload_auth"] = auth
+            FakeAssemblyStt.captured["upload_body"] = body
+            self._json({"upload_url": "https://fake/audio.wav"})
+        elif self.path.endswith("/v2/transcript"):
+            FakeAssemblyStt.captured["create_auth"] = auth
+            FakeAssemblyStt.captured["create_body"] = json.loads(
+                body or b"{}")
+            self._json({"id": "t1", "status": "queued"})
+
+    def do_GET(self):
+        if self.path.endswith("/v2/transcript/t1"):
+            FakeAssemblyStt.captured["polls"] += 1
+            FakeAssemblyStt.captured["poll_auth"] = \
+                self.headers.get("authorization")
+            self._json({
+                "status": "completed", "text": "Hello assembly",
+                "language_code": "en", "audio_end_ms": 2000,
+                "confidence": 0.9,
+                "words": [{"text": "Hello", "start": 100, "end": 500,
+                           "speaker": "A"},
+                          {"text": "assembly", "start": 600, "end": 1500}],
+            })
+
+
+class TestAssemblyAIStT(unittest.TestCase):
+    def setUp(self):
+        self.wav = _tiny_wav(os.path.join(HERE, "_test_stt_clip.wav"))
+        self.srv, url = serve(FakeAssemblyStt)
+        self.prov = va.AssemblyAISTTProvider(
+            {"api_key": "aa-key", "base_url": url})
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        os.remove(self.wav)
+
+    def test_upload_create_poll_flow_and_mapping(self):
+        res = self.prov.transcribe(self.wav, {"vocab": "kubectl",
+                                              "language": "en"})
+        c = FakeAssemblyStt.captured
+        self.assertEqual(c["upload_auth"], "aa-key")
+        self.assertTrue(c["upload_body"])            # raw WAV uploaded
+        self.assertEqual(c["create_body"]["audio_url"], "https://fake/audio.wav")
+        self.assertIn("word_boost", c["create_body"])
+        self.assertEqual(c["create_body"]["language_code"], "en")
+        self.assertEqual(c["polls"], 1)
+        # word times arrive in MILLISECONDS and must be converted to seconds
+        self.assertEqual(res.words[0]["start"], 0.1)
+        self.assertEqual(res.words[0]["end"], 0.5)
+        self.assertEqual(res.words[0]["speaker"], "A")
+        self.assertEqual(res.speakers, ["A"])
+        self.assertEqual(res.text, "Hello assembly")
+        self.assertEqual(res.duration, 2.0)
+
+
+class TestSTTVoicePipeline(unittest.TestCase):
+    """_process_voice must route through the STT facade - and on a provider
+    failure keep the recording and tell the user instead of crashing."""
+
+    def setUp(self):
+        self.wav = _tiny_wav(os.path.join(HERE, "_test_stt_clip.wav"))
+        self._saved_stt = va.STT
+        self._saved_ask = va.ask_llm
+        self._saved_busy = va.CONTROLLER.busy
+
+        class FakeRecorder:
+            last_peak = 3000
+            last_secs = 1.5
+
+            def stop(self):
+                return self.wavpath
+
+        self.rec = FakeRecorder()
+        va.CONTROLLER.recorder = self.rec
+
+    def tearDown(self):
+        va.STT = self._saved_stt
+        va.ask_llm = self._saved_ask
+        va.CONTROLLER.busy = self._saved_busy
+        va.CONTROLLER.recorder = None
+        va.STATE.update(transcript="", answer="")
+        # The success path deletes the WAV after transcription (as before);
+        # the failure path keeps it. Remove it only if it still exists.
+        if os.path.exists(self.wav):
+            os.remove(self.wav)
+
+    def _fake_facade(self, text=None, error=None):
+        class F:
+            provider_name = "local"
+
+            def text(self, wav_path, beam_size=None, vocab=None):
+                if error:
+                    raise error
+                return text
+
+        return F()
+
+    def test_voice_answer_flows_through_stt(self):
+        self.rec.wavpath = self.wav
+        va.STT = self._fake_facade(text="what is a left join")
+        va.ask_llm = lambda *a, **k: "A LEFT JOIN keeps all rows..."
+        va.CONTROLLER.busy = True
+        va.CONTROLLER._process_voice()
+        snap = va.STATE.snapshot()
+        self.assertEqual(snap["transcript"], "what is a left join")
+        self.assertIn("LEFT JOIN", snap["answer"])
+        self.assertFalse(va.CONTROLLER.busy)
+
+    def test_stt_error_keeps_recording_and_reports(self):
+        self.rec.wavpath = self.wav
+        va.STT = self._fake_facade(
+            error=va.STTError("Deepgram STT: API key rejected (HTTP 401).",
+                               "deepgram", 401))
+        va.CONTROLLER.busy = True
+        va.CONTROLLER._process_voice()
+        snap = va.STATE.snapshot()
+        self.assertEqual(snap["status"], "idle")
+        self.assertIn("Transcription failed", snap["answer"])
+        self.assertIn("API key rejected", snap["answer"])
+        self.assertIn(self.wav, snap["answer"])   # the kept recording's path
+        self.assertTrue(os.path.exists(self.wav))  # not deleted
+        self.assertFalse(va.CONTROLLER.busy)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
