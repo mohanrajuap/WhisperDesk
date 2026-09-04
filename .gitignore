@@ -20,3 +20,5 @@ dist/
 *.spec.bak
 _test_speech*.wav
 _live_stt_probe.py
+_interview_demo.py
+_demo_out.txt
