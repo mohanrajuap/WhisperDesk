@@ -2116,6 +2116,9 @@ class TestSTTLocalAndSelection(unittest.TestCase):
     def test_only_configured_providers_are_available(self):
         saved = {k: dict(v) for k, v in va.STT_PROVIDERS.items()}
         try:
+            # start from a clean slate: the developer's config.json may hold
+            # real API keys, which must not make this test environment-dependent
+            va.STT_PROVIDERS.clear()
             self.assertEqual(va.stt_available_providers(), ["local"])
             va.STT_PROVIDERS["deepgram"] = {"api_key": "k", "model": "nova-3"}
             self.assertIn("deepgram", va.stt_available_providers())
@@ -2510,6 +2513,84 @@ class TestSTTVoicePipeline(unittest.TestCase):
         self.assertIn(self.wav, snap["answer"])   # the kept recording's path
         self.assertTrue(os.path.exists(self.wav))  # not deleted
         self.assertFalse(va.CONTROLLER.busy)
+
+
+class FakeFishStt(BaseHTTPRequestHandler):
+    captured = {}
+    reply_status = 200
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        FakeFishStt.captured = {
+            "auth": self.headers.get("Authorization"),
+            "path": self.path,
+            "body": self.rfile.read(n)}
+        if FakeFishStt.reply_status != 200:
+            payload = json.dumps(
+                {"status": 402, "message": "no credits"}).encode()
+            self.send_response(FakeFishStt.reply_status)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        payload = json.dumps({
+            "text": "What is a left join in SQL",
+            "duration": 2.5,
+            "language_code": "en", "language": "English",
+            "segments": [{"text": "What is a left join in SQL",
+                          "start": 0.0, "end": 2.4}],
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class TestFishAudioSTT(unittest.TestCase):
+    def setUp(self):
+        self.wav = _tiny_wav(os.path.join(HERE, "_test_stt_clip.wav"))
+        self.srv, url = serve(FakeFishStt)
+        self.prov = va.FishAudioSTTProvider(
+            {"api_key": "sk-fish-test", "base_url": url})
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        os.remove(self.wav)
+
+    def test_request_format_and_mapping(self):
+        res = self.prov.transcribe(self.wav, {"language": "en"})
+        c = FakeFishStt.captured
+        self.assertEqual(c["auth"], "Bearer sk-fish-test")
+        self.assertTrue(c["path"].endswith("/v1/asr"))
+        self.assertIn(b'name="audio"; filename="clip.wav"', c["body"])
+        self.assertIn(b"ignore_timestamps", c["body"])   # timestamps on
+        self.assertIn(b'"en"'.replace(b'"', b''), c["body"])  # language sent
+        self.assertEqual(res.text, "What is a left join in SQL")
+        self.assertEqual(res.provider, "fishaudio")
+        self.assertEqual(res.language, "en")
+        self.assertEqual(res.duration, 2.5)
+        self.assertEqual(res.segments[0]["end"], 2.4)
+
+    def test_no_credits_maps_to_friendly_error(self):
+        """402 = valid key but an empty Fish Audio account balance."""
+        FakeFishStt.reply_status = 402
+        try:
+            with self.assertRaises(va.STTError) as cm:
+                self.prov.transcribe(self.wav, {})
+            self.assertIn("no credits", str(cm.exception))
+        finally:
+            FakeFishStt.reply_status = 200
+
+    def test_missing_key_is_a_friendly_error(self):
+        prov = va.FishAudioSTTProvider({"api_key": ""})
+        with self.assertRaises(va.STTError) as cm:
+            prov.transcribe(self.wav, {})
+        self.assertIn("api_key", str(cm.exception))
 
 
 if __name__ == "__main__":

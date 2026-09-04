@@ -18,3 +18,4 @@ _test_silence.wav
 build/
 dist/
 *.spec.bak
+_test_speech*.wav

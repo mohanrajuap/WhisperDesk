@@ -660,6 +660,9 @@ DEFAULT_CONFIG = {
         "assemblyai": {
             "api_key": "",
         },
+        "fishaudio": {
+            "api_key": "",
+        },
     },
     # Fix common Whisper mis-hearings of tech terms (word/phrase -> correct).
     "corrections": {
@@ -1773,6 +1776,74 @@ class AssemblyAISTTProvider(STTProvider):
             metadata={"transcript_id": tid})
 
 
+class FishAudioSTTProvider(STTProvider):
+    """Fish Audio ASR (POST /v1/asr, Bearer 'sk-fish-...' key). Verified:
+    multipart audio + optional language + ignore_timestamps=false for
+    segment times; response text/duration/segments/language_code. A
+    dedicated adapter because their request/response format is NOT
+    OpenAI-compatible (no /audio/transcriptions path, no model field)."""
+
+    name = "fishaudio"
+    capabilities = ("batch", "segment_timestamps", "language")
+
+    def __init__(self, cfg):
+        self.api_key = str(cfg.get("api_key", ""))
+        self.base_url = str(cfg.get("base_url", "") or
+                            "https://api.fish.audio").rstrip("/")
+
+    def transcribe(self, wav_path, options=None):
+        if not self.api_key:
+            raise STTError("Fish Audio STT: set stt_providers.fishaudio."
+                           "api_key in config.json.", self.name)
+        options = options or {}
+        with open(wav_path, "rb") as f:
+            files = {"audio": ("clip.wav", f, "audio/wav")}
+            data = {"ignore_timestamps": "false"}   # want segment times
+            if options.get("language"):
+                data["language"] = options["language"]
+            try:
+                resp = HTTP.post(f"{self.base_url}/v1/asr",
+                                 files=files, data=data,
+                                 headers={"Authorization":
+                                          f"Bearer {self.api_key}"},
+                                 timeout=180)
+            except requests.exceptions.Timeout:
+                raise STTError("Fish Audio STT timed out.", self.name)
+            except requests.exceptions.ConnectionError:
+                raise STTError("Fish Audio STT: could not reach "
+                               f"{self.base_url} - check your connection.",
+                               self.name)
+        if resp.status_code == 401:
+            raise STTError("Fish Audio STT: API key rejected (HTTP 401).",
+                           self.name, 401)
+        if resp.status_code == 402:
+            raise STTError("Fish Audio STT: account has no credits "
+                           "(HTTP 402).", self.name, 402)
+        if resp.status_code == 503:
+            raise STTError("Fish Audio STT: server overloaded (HTTP 503) - "
+                           "try again in a moment.", self.name, 503)
+        if resp.status_code == 429:
+            raise STTError("Fish Audio STT: rate limited (HTTP 429).",
+                           self.name, 429)
+        if resp.status_code >= 400:
+            raise STTError(f"Fish Audio STT error HTTP {resp.status_code}: "
+                           f"{resp.text[:200]}", self.name, resp.status_code)
+        try:
+            payload = resp.json()
+        except ValueError:
+            raise STTError("Fish Audio STT: unexpected non-JSON response: "
+                           f"{resp.text[:200]}", self.name)
+        text = _stt_word_count_check(payload, "Fish Audio STT")
+        segments = [
+            {"text": str(s.get("text", "")).strip(),
+             "start": s.get("start"), "end": s.get("end")}
+            for s in (payload.get("segments") or []) if s.get("text")]
+        return TranscriptResult(
+            text, provider=self.name, language=payload.get("language_code"),
+            duration=payload.get("duration"), segments=segments or None,
+            metadata={"endpoint": f"{self.base_url}/v1/asr"})
+
+
 # Registry: config name -> adapter class. A new provider is added by
 # writing one class and one line here; nothing else in the app changes.
 STT_PROVIDER_CLASSES = {
@@ -1780,6 +1851,7 @@ STT_PROVIDER_CLASSES = {
     "elevenlabs": ElevenLabsSTTProvider,
     "deepgram": DeepgramSTTProvider,
     "assemblyai": AssemblyAISTTProvider,
+    "fishaudio": FishAudioSTTProvider,
 }
 
 # Friendly labels for the dropdowns (PC window + phone page).
@@ -1789,6 +1861,7 @@ STT_LABELS = {
     "elevenlabs": "ElevenLabs Scribe",
     "deepgram": "Deepgram",
     "assemblyai": "AssemblyAI",
+    "fishaudio": "Fish Audio",
 }
 
 

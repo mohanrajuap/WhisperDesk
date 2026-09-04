@@ -350,16 +350,17 @@ in `config.json` (restart once after editing):
                   "model": "whisper-large-v3-turbo", "api_key": "..."},
   "elevenlabs":  {"api_key": "...", "model": "scribe_v2", "diarize": false},
   "deepgram":    {"api_key": "...", "model": "nova-3"},
-  "assemblyai":  {"api_key": "..."}
+  "assemblyai":  {"api_key": "..."},
+  "fishaudio":   {"api_key": "sk-fish-..."}
 }
 ```
 
 - **openai** is the generic **OpenAI-compatible** adapter — point `base_url`
   at OpenAI, Groq, Together, or a self-hosted `/v1/audio/transcriptions`
   server (any key value works for a keyless local server).
-- **elevenlabs** (Scribe), **deepgram** (Nova-3), and **assemblyai** are
-  dedicated adapters using each API's native request/response format
-  (they differ, so each has its own adapter).
+- **elevenlabs** (Scribe), **deepgram** (Nova-3), **assemblyai**, and
+  **fishaudio** (ASR) are dedicated adapters using each API's native
+  request/response format (they differ, so each has its own adapter).
 - Every cloud adapter gets the app's `whisper_vocab`/topic vocabulary as the
   provider's keyterm/keyword/word-boost equivalent, applies the same
   tech-term corrections map to the result, and returns word timestamps and
