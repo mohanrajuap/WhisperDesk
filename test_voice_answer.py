@@ -135,6 +135,28 @@ class FakeStallSSE(BaseHTTPRequestHandler):
             pass
 
 
+class FakeTranslate(BaseHTTPRequestHandler):
+    """Non-streaming JSON chat completion used by the English conversion."""
+    hits = 0
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        type(self).hits += 1
+        n = int(self.headers.get("Content-Length", 0))
+        self.rfile.read(n)
+        body = json.dumps({"choices": [{"message": {"content":
+            "Delete files older than one hundred days on the server with "
+            "a single command."}}]})
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
 def seg(text, no_speech_prob=0.0, avg_logprob=-0.3):
     return types.SimpleNamespace(text=text, no_speech_prob=no_speech_prob,
                                  avg_logprob=avg_logprob)
@@ -2743,8 +2765,59 @@ class TestOnlineStall(unittest.TestCase):
             srvB.shutdown()
 
 
+class TestAlwaysEnglish(unittest.TestCase):
+    """stt_always_english: non-Latin transcripts (Devanagari from Hinglish
+    speech) are converted to natural English; ASCII text is never touched and
+    never costs a network call."""
+
+    def _patch(self, url=None, key="k", flag=True):
+        self._old = (va.ONLINE_API_URL, va.ONLINE_API_KEY,
+                     va.STT_ALWAYS_ENGLISH)
+        va.ONLINE_API_URL = url
+        va.ONLINE_API_KEY = key
+        va.STT_ALWAYS_ENGLISH = flag
+
+    def tearDown(self):
+        if hasattr(self, "_old"):
+            (va.ONLINE_API_URL, va.ONLINE_API_KEY,
+             va.STT_ALWAYS_ENGLISH) = self._old
+
+    def test_ascii_never_touches_the_network(self):
+        srv, url = serve(FakeTranslate)
+        FakeTranslate.hits = 0
+        self._patch(url)
+        try:
+            out = va.to_english_letters("What is a left join in SQL?")
+            self.assertEqual(out, "What is a left join in SQL?")
+            self.assertEqual(FakeTranslate.hits, 0)   # no call made
+        finally:
+            srv.shutdown()
+
+    def test_devanagari_is_converted_to_english(self):
+        srv, url = serve(FakeTranslate)
+        FakeTranslate.hits = 0
+        self._patch(url)
+        try:
+            out = va.to_english_letters("फाइल डिलीट करो जो सौ दिन पुरानी हैं")
+            self.assertIn("Delete files", out)
+            self.assertEqual(FakeTranslate.hits, 1)
+        finally:
+            srv.shutdown()
+
+    def test_failure_keeps_the_original_text(self):
+        self._patch("http://127.0.0.1:1/x")   # nothing listens -> refused
+        hindi = "फाइल डिलीट करो"
+        self.assertEqual(va.to_english_letters(hindi), hindi)
+
+    def test_flag_off_returns_untouched(self):
+        self._patch("http://127.0.0.1:1/x", flag=False)
+        hindi = "फाइल डिलीट करो"
+        self.assertEqual(va.to_english_letters(hindi), hindi)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 
 
 

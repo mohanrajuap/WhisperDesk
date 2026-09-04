@@ -300,7 +300,13 @@ never grows without bound.
   (losers stay streaming as hot standby for ~12s after the first token, so a
   provider that dies right after starting is replaced automatically).
 - `whisper_language` — force the transcript language (e.g. `en`); `""` = auto-
-  detect (slower, can guess wrong).
+  detect (slower, can guess wrong). Note: cloud STT engines treat this as a
+  loose hint — Hinglish speech can still come back in Devanagari script.
+- `stt_always_english` — when `true` (default), any transcript that arrives in
+  a non-Latin script (e.g. Devanagari from Hinglish speech) is converted to
+  natural English with one small online call before it reaches the screen or
+  the LLM. Pure-English speech never triggers it, and any failure keeps the
+  original text.
 - `whisper_vocab` — comma-separated technical terms given to Whisper as a
   vocabulary hint so commands like `grep` / `chmod` / `kubectl` and SQL terms
   transcribe correctly. Add your own domain words.

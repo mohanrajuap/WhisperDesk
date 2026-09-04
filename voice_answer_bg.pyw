@@ -569,6 +569,10 @@ DEFAULT_CONFIG = {
     #                               this long (stalled/queued provider); the
     #                               app then recovers instead of hanging
     "whisper_language": "en",     # force transcript language ("" = auto)
+    "stt_always_english": True,   # transcripts written in a non-Latin script
+    #   (e.g. Devanagari from Hinglish speech) are converted to natural
+    #   English before display/answering; costs one small online call, only
+    #   when a transcript actually contains non-Latin text
     # Comma-separated technical terms fed to Whisper as a hint so it stops
     # mangling them. Add your own domain words here.
     # Keep this list FOCUSED. Whisper's keyword boosting DILUTES when the vocab
@@ -900,6 +904,9 @@ LLM_CONNECT_SECS = 15.0           # cap for establishing the connection
 RACE_CONFIRM_SECS = 12.0
 STALL_MARK = "stopped responding"
 WHISPER_LANGUAGE = (CFG.get("whisper_language") or "").strip() or None
+# Convert non-Latin transcripts (Hinglish spoken -> Devanagari output) into
+# natural English before they reach the screen or the answer pipeline.
+STT_ALWAYS_ENGLISH = bool(CFG.get("stt_always_english", True))
 WHISPER_VOCAB = (CFG.get("whisper_vocab") or "").strip() or None
 WHISPER_BEAM = max(1, int(CFG.get("whisper_beam_size", 5)))
 LIVE_BEAM = max(1, int(CFG.get("live_beam_size", 1)))
@@ -2048,6 +2055,52 @@ def ocr_image(arr):
 HTTP = requests.Session()
 
 
+def to_english_letters(text):
+    """'stt_always_english': convert a transcript that came back in a non-Latin
+    script (Hinglish speech often transcribes to Devanagari even when the
+    language is forced to English - the cloud engines use the hint loosely)
+    into natural English, so the screen and the LLM always see English text.
+
+    Pure-ASCII transcripts are returned untouched (no API call). The conversion
+    is one small non-streamed online request; any failure keeps the original
+    text, so this can never break the flow."""
+    if not STT_ALWAYS_ENGLISH or not text:
+        return text
+    if len(text) > 1500:                    # don't pay to convert a wall of text
+        return text
+    if not re.search(r"[^\x00-\x7F]", text):
+        return text                          # already plain ASCII English
+    if not ONLINE_API_KEY:
+        return text
+    try:
+        resp = HTTP.post(
+            ONLINE_API_URL,
+            json={"model": ONLINE_MODEL, "stream": False,
+                  "temperature": 0.2, "max_tokens": 400,
+                  "messages": [
+                      {"role": "system", "content":
+                       "You convert speech-recognition transcripts to clean "
+                       "English. The text may be Hinglish/Hindi or another "
+                       "language written in a non-Latin script. Output the "
+                       "same question or intent in natural English. Reply "
+                       "with ONLY the converted text - no quotes, no "
+                       "preamble, no explanations."},
+                      {"role": "user", "content": text}]},
+            headers={"Authorization": f"Bearer {ONLINE_API_KEY}",
+                     "Content-Type": "application/json"},
+            timeout=(10, 25))
+        if resp.status_code >= 400:
+            raise requests.RequestException(f"HTTP {resp.status_code}")
+        out = (resp.json()["choices"][0]["message"]["content"] or "").strip()
+        if not out:
+            raise requests.RequestException("empty conversion")
+        log.info("transcript -> English (%d chars)", len(out))
+        return out
+    except Exception as e:  # noqa: BLE001 - keep the original on any failure
+        log.info("transcript English conversion skipped: %s", e)
+        return text
+
+
 def ask_llm(text, style="", engine="offline", history=None, on_delta=None,
             usage=None, max_tokens=None, race=None):
     """Ask the LLM. Streams: on_delta(partial_text) is called as tokens
@@ -2992,6 +3045,8 @@ class Controller:
                              answer="Couldn't transcribe any speech. Try a "
                              "longer, clearer clip.")
                 return
+            if STT_ALWAYS_ENGLISH:
+                transcript = to_english_letters(transcript)
             self._answer(transcript, f"{secs:.1f}s voice  |  {level_word(peak)}",
                          prep_secs=hear_secs, prep_label="heard")
         except STTError as e:
@@ -3658,6 +3713,8 @@ class LiveEngine:
         if not text:
             STATE.update(status="idle")
             return
+        if STT_ALWAYS_ENGLISH:
+            text = to_english_letters(text)
         CONTROLLER.last_question = text
         CONTROLLER.last_source = "voice"
         composed = CONTROLLER.compose(text)
