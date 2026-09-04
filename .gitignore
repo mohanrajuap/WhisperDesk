@@ -20,3 +20,6 @@ dist/
 *.spec.bak
 _test_speech*
 _demo_out.txt
+_e2e_test.py
+_smoke_test.py
+_llm_bench.py
