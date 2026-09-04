@@ -296,9 +296,11 @@ never grows without bound.
 - `llm_stall_secs` — online-API stall watchdog (default `30`). If a provider
   sends no data for this long (queued/congested API), the app abandons the
   stream with a clear "stopped responding" message instead of hanging in
-  "processing" for minutes — and race mode fails over to a healthy provider
-  (losers stay streaming as hot standby for ~12s after the first token, so a
-  provider that dies right after starting is replaced automatically).
+  "processing" for minutes. Race mode builds on it: losers stay streaming as
+  hot standby for ~12s after the first token (a winner that dies right after
+  starting is replaced automatically), and once a winner finishes the
+  remaining losers are force-aborted — a dead provider can never delay the
+  answer, the race returns the moment a winner is decided.
 - `whisper_language` — force the transcript language (e.g. `en`); `""` = auto-
   detect (slower, can guess wrong). Note: cloud STT engines treat this as a
   loose hint — Hinglish speech can still come back in Devanagari script.
@@ -396,18 +398,25 @@ never in the repo, logs, or the commands below).
 | STT provider | Live result |
 | --- | --- |
 | **Local Whisper** (base, CPU) | Works offline — 0.15–0.30 s on a 2.5–10 s clip; transcripts matched the cloud engines word-for-word on clean audio |
-| **ElevenLabs Scribe** | **Verified live** — US-English *and* Indian-English (en-IN) clips transcribed perfectly; word timestamps + confidence returned; ~1–2 s per question |
-| **Fish Audio** | **Key valid, account empty** — auth accepted, but transcription returns HTTP 402 "no credits"; add credits at fish.audio and it's ready |
+| **ElevenLabs Scribe** | **Verified live** — US-English, Indian-English (en-IN) and Hinglish clips transcribed correctly; word timestamps + confidence returned; ~1–2 s per question |
+| **Fish Audio** | **Verified live** (after credits were added to the account) — clean transcripts of real speech in ~1–2 s. Its silence/noise hallucination (the classic endless "no no no", seen on a muted 66 s clip) is now caught by the cloud junk guard |
 | **OpenAI-compatible** (Groq etc.) | Not live-tested (no key configured); request format covered by fake-server tests |
 | **Deepgram / AssemblyAI** | Not live-tested (no key configured); adapters covered by fake-server tests |
 
-The same interview question + audio measured end-to-end: ElevenLabs Scribe
-~2 s to hear, then **DeepSeek answered in 6.7 s** while **Gemini
-(flash-lite) answered in 1.5–2.4 s** — both complete and well-structured,
-driven through the app's real compose/history path (race mode disabled in
-the test so the provider is deterministic).
+Answer-provider note from the same day: DeepSeek answers in 3–6 s when
+healthy, and Gemini measured 1.5–2.4 s in the morning — but that evening
+Google's `gemini-flash-lite-latest` became overloaded (HTTP 503 "high
+demand", then 30 s silences). The stall watchdog + race failover kept
+answers flowing from DeepSeek/Kimi the whole time, and the Gemini config
+now points at `gemini-3.1-flash-lite` (the 2.5 family returns "no longer
+available to new users" on this key), verified live at 5–10 s per answer.
 
-Three small tools (in the repo root; run from the app folder) replay any
+Also verified end-to-end: Hinglish speech transcribed in mixed Devanagari
+was converted to natural English by `stt_always_english` before display,
+and the hallucination guard blocked a 150-word "no no no" transcript from
+ever reaching the LLM.
+
+Five small tools (in the repo root; run from the app folder) replay any
 provider live before you commit to it:
 
 - `python _live_stt_probe.py elevenlabs` — transcribe the sample clip
@@ -416,12 +425,18 @@ provider live before you commit to it:
   text, language, word timestamps, speakers.
 - `python _interview_demo.py gemini` — full voice→text→answer chain: Windows
   TTS speaks an interview question, ElevenLabs Scribe transcribes it, and
-  the named online provider (`DeepSeek`, `Gemini`, `Kimi`, `Groq`) answers
-  through `Controller._answer` — exactly the production path.
+  the named online provider (`DeepSeek`, `Gemini`, `Kimi`) answers through
+  `Controller._answer` — exactly the production path.
 - `python _accent_demo.py` — Indian-accent head-to-head: the Edge neural
   voice Neerja (en-IN) speaks the question; Scribe vs local Whisper on the
   same clip; Gemini answers. Needs `pip install edge-tts` (dev-only, not an
   app dependency).
+- `python _e2e_test.py` — live end-to-end: TTS English *and* Hinglish
+  clips → real ElevenLabs STT → always-English conversion → race-mode
+  answer, timing every stage.
+- `python _smoke_test.py` — full-app smoke: 16 live checks across config,
+  both engines (Ollama + online), race, STT, the phone-server endpoint
+  battery, state/history and whisper device switching.
 
 The scripts read keys from `config.json` and never log or print them; demo
 audio (`_test_speech*`, `_demo_out.txt`) is git-ignored. If a transcription
@@ -500,10 +515,13 @@ model; the format is OpenAI-compatible.
 - **Cleaner input for the LLM** — transcripts are scrubbed before being sent:
   Whisper's noise hallucinations ("Thanks for watching!", lone "you") are
   dropped, low-confidence segments invented from background noise are
-  filtered, and repetition loops are collapsed. The question is then sent
-  with a labelled structure (`Topic context:` line + whether it was spoken
-  or typed), so the model knows when to expect recognition errors and when
-  the text is exact.
+  filtered, and repetition loops are collapsed. Cloud STT transcripts get the
+  same protection: repetition hallucinations ("no no no...") and known junk
+  phrases are dropped before they reach the screen, and non-Latin transcripts
+  (Hinglish spoken → Devanagari) are converted to natural English
+  (`stt_always_english`). The question is then sent with a labelled structure
+  (`Topic context:` line + whether it was spoken or typed), so the model
+  knows when to expect recognition errors and when the text is exact.
 
 ### Tests
 
@@ -513,11 +531,15 @@ Run the test suite any time you change the code:
 python test_voice_answer.py
 ```
 
-It covers the audio downmix, transcript cleanup, prompt building, history and
-context, config defaults, both streaming LLM clients (against fake local
-servers), and the phone web endpoints. Two extra tests run automatically when
-possible: a real Ollama round-trip (if Ollama is up), and a real Whisper
-transcription if you set `VA_TEST_WHISPER=1` first.
+It covers the audio downmix, transcript cleanup (including the cloud junk
+guard and always-English conversion), prompt building, history and context,
+config defaults, both streaming LLM clients plus the stall watchdog and race
+failover (against fake local servers), the phone HTML/JS integrity check, and
+the phone web endpoints. Two extra tests run automatically when possible: a
+real Ollama round-trip (if Ollama is up), and a real Whisper transcription if
+you set `VA_TEST_WHISPER=1` first. For a live full-app pass, `python
+_smoke_test.py` runs 16 checks against real services (see *Live
+verification* above).
 
 ### Screenshot -> Ask (screen OCR)
 
