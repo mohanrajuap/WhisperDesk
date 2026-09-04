@@ -19,8 +19,4 @@ build/
 dist/
 *.spec.bak
 _test_speech*
-_live_stt_probe.py
-_interview_demo.py
 _demo_out.txt
-_accent_demo.py
-_tts_onecore.ps1

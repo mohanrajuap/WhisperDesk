@@ -374,6 +374,49 @@ Everything else is untouched: audio recording, the answer pipeline, both
 engines (Ollama/online), and the UI all work exactly the same with any STT
 provider selected.
 
+#### Live verification (2026-09) and the demo tools
+
+The regression suite (see *Tests*) checks every adapter against a fake
+server; this table is real API calls made from a Windows machine with the
+same code paths the app uses. Keys live in `config.json` only (git-ignored —
+never in the repo, logs, or the commands below).
+
+| STT provider | Live result |
+| --- | --- |
+| **Local Whisper** (base, CPU) | Works offline — 0.15–0.30 s on a 2.5–10 s clip; transcripts matched the cloud engines word-for-word on clean audio |
+| **ElevenLabs Scribe** | **Verified live** — US-English *and* Indian-English (en-IN) clips transcribed perfectly; word timestamps + confidence returned; ~1–2 s per question |
+| **Fish Audio** | **Key valid, account empty** — auth accepted, but transcription returns HTTP 402 "no credits"; add credits at fish.audio and it's ready |
+| **OpenAI-compatible** (Groq etc.) | Not live-tested (no key configured); request format covered by fake-server tests |
+| **Deepgram / AssemblyAI** | Not live-tested (no key configured); adapters covered by fake-server tests |
+
+The same interview question + audio measured end-to-end: ElevenLabs Scribe
+~2 s to hear, then **DeepSeek answered in 6.7 s** while **Gemini
+(flash-lite) answered in 1.5–2.4 s** — both complete and well-structured,
+driven through the app's real compose/history path (race mode disabled in
+the test so the provider is deterministic).
+
+Three small tools (in the repo root; run from the app folder) replay any
+provider live before you commit to it:
+
+- `python _live_stt_probe.py elevenlabs` — transcribe the sample clip
+  `_test_speech16k.wav` (git-ignored) with any configured STT provider
+  (`elevenlabs`, `deepgram`, `fishaudio`, ...) and print the full result:
+  text, language, word timestamps, speakers.
+- `python _interview_demo.py gemini` — full voice→text→answer chain: Windows
+  TTS speaks an interview question, ElevenLabs Scribe transcribes it, and
+  the named online provider (`DeepSeek`, `Gemini`, `Kimi`, `Groq`) answers
+  through `Controller._answer` — exactly the production path.
+- `python _accent_demo.py` — Indian-accent head-to-head: the Edge neural
+  voice Neerja (en-IN) speaks the question; Scribe vs local Whisper on the
+  same clip; Gemini answers. Needs `pip install edge-tts` (dev-only, not an
+  app dependency).
+
+The scripts read keys from `config.json` and never log or print them; demo
+audio (`_test_speech*`, `_demo_out.txt`) is git-ignored. If a transcription
+fails the app keeps the recording and names its path, so you can retry with
+another provider. Because testing keys were pasted in chat, rotate them from
+the provider dashboards when convenient.
+
 ### Roles
 
 A **Role** dropdown groups the topics so the Topic list stays short and
