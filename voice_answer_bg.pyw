@@ -4203,6 +4203,11 @@ PHONE_HTML = """<!doctype html>
         <select id="monitor" onchange="setMonitor()" style="display:none"></select>
       </div>
       <div class="row">
+        <button id="livebtn" class="btn" onclick="toggleLive()">Live: OFF</button>
+        <button id="reaskbtn" class="btn" onclick="reask()">Re-ask</button>
+        <button id="mutebtn" class="btn" onclick="toggleMute()">Mute</button>
+      </div>
+      <div class="row">
         <button id="shotbtn" class="btn" onclick="screenshot()">Screenshot &rarr; ask</button>
         <button id="checkbtn" class="btn" onclick="checkConn()">Check</button>
       </div>

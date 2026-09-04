@@ -15,6 +15,7 @@ Optional extras (auto-skipped when unavailable):
 import importlib.util
 import json
 import os
+import re
 import threading
 import time
 import types
@@ -2593,5 +2594,29 @@ class TestFishAudioSTT(unittest.TestCase):
         self.assertIn("api_key", str(cm.exception))
 
 
+class TestPhoneHtmlIds(unittest.TestCase):
+    """Every element id the phone page's JS touches must exist in its HTML.
+    In 194a5c4 a row (Live/Re-ask/Mute buttons) was replaced by the STT row,
+    leaving render() with getElementById('mutebtn') = null -> TypeError on
+    every state push, which froze ALL dropdown population + answer updates
+    on the phone page while the GUI kept working."""
+
+    def test_all_js_id_refs_exist_in_html(self):
+        blob = va.PHONE_HTML
+        ids = set(re.findall(r'id="([a-zA-Z_]+)"', blob))
+        refs = set(re.findall(r"getElementById\('([a-zA-Z_]+)'\)", blob))
+        self.assertEqual(sorted(refs - ids), [],
+                         "JS references elements missing from PHONE_HTML: "
+                         + ", ".join(sorted(refs - ids)))
+        dups = [i for i in ids if blob.count('id="%s"' % i) > 1]
+        self.assertEqual(dups, [])
+
+    def test_core_controls_present(self):
+        for cid in ("livebtn", "reaskbtn", "mutebtn", "sttsel", "minbtn",
+                    "killbtn", "amode", "engine", "provider", "topic", "role"):
+            self.assertIn('id="%s"' % cid, va.PHONE_HTML)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
