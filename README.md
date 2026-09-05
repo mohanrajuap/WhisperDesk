@@ -1,20 +1,20 @@
-# WhisperDesk — offline system-audio → local LLM
+# Voice Answer — system audio → local & cloud LLMs
 
 > **New here? Read [GETTING_STARTED.md](GETTING_STARTED.md)** for a clean,
 > step-by-step install-and-use guide. This README is the full reference.
 
-
-A small Windows app. Press one key (from any app — Teams, Zoom, a browser) to
-start recording whatever your PC is playing, press it again to stop. The app
-transcribes the audio with a local Whisper model and asks a local LLM to answer
-it, then shows the answer in an always-on-top window. **Everything runs
-offline** — no audio or text leaves your machine.
+**Voice Answer** is a small Windows app. Press one key (from any app —
+Teams, Zoom, a browser) to start recording whatever your PC is playing, press
+it again to stop. The app transcribes the audio with a local Whisper model or
+a cloud STT provider, then sends the text to a local Ollama model or a cloud
+LLM and shows the answer in a window. Everything can run fully offline.
 
 ```
 [System audio: Teams/any app]  ->  WASAPI loopback capture
      ->  faster-whisper (speech → text, on CPU)
-     ->  Ollama local LLM (text → answer)
-     ->  Answer shown on screen
+        or  ElevenLabs Scribe / Deepgram / Fish Audio / OpenAI-compatible
+     ->  Ollama local LLM  or  DeepSeek/Kimi/Gemini (cloud)
+        ->  Answer shown on screen
 ```
 
 ## Recommended models (CPU-only, modest laptop)
@@ -62,8 +62,10 @@ Set with `VA_OLLAMA_MODEL`.
 ## Run it
 
 ```
-python voice_answer.py
+pythonw voice_answer_bg.pyw
 ```
+
+Or use one of the launcher batch files (see *Launch modes* below).
 
 - Wait for the button to turn green ("Start Recording") — the Whisper model
   loads on first launch (and downloads once, ~150 MB for `base`).
@@ -79,21 +81,27 @@ The window stays on top so you can see it over Teams/Zoom.
 `voice_answer_bg.pyw` puts the **recording control on the PC** and shows the
 **answer on your phone**. On the PC you get a small always-on-top Record/Stop
 button *and* a global hotkey; the transcript and answer appear only on the phone
-(the phone page has no controls — it's display-only). Three launch modes:
-normal (window visible), hidden (no window, driven from phone + hotkeys), and
-GUI (same as normal). The PC window is invisible to Teams/Zoom screen-share
-capture.
+(the phone page has no controls — it's display-only). Four launch modes:
+normal, hidden, GUI, and premium. The PC window is invisible to Teams/Zoom
+screen-share capture.
 
 ### Launch modes
 
-`voice_answer_bg.pyw` has three launch modes, selectable via command-line
+`voice_answer_bg.pyw` has four launch modes, selectable via command-line
 arguments or the batch files:
 
 | Mode | How to launch | What runs |
 |------|---------------|-----------|
 | **Normal** | `pythonw voice_answer_bg.pyw` or `Start Voice Answer.bat` | `ControlWindow` (PC controls, always-on-top) **+** `PhoneGuiWindow` (background sync, hidden from capture) |
-| **GUI** | `Start Voice Answer GUI.bat` or `--gui` | `PhoneGuiWindow` only — the phone-like GUI on the PC, hidden from capture |
-| **Hidden** | `Start Voice Answer (hidden).bat` or `--hidden` | `ControlWindow` only, hidden (withdraw); drive from phone + hotkeys |
+| **GUI** | `Start Voice Answer (GUI).bat` or `--gui` | `PhoneGuiWindow` only — the phone-like GUI on the PC, hidden from capture |
+| **Hidden** | `Start Voice Answer (hidden).bat` or `Start Voice Answer (stealth).bat` or `--hidden` | `ControlWindow` only, hidden (withdraw); drive from phone + hotkeys |
+| **Premium** | `Start Voice Answer (premium).bat` or `--premium` | `PremiumWindow` (world-class desktop UI) with optional hidden start |
+| **Stealth exe** | `Start Voice Answer (stealth hidden).bat` | `dist/RuntimeBroker.exe --hidden` (PyInstaller one-file, no console) |
+
+The three stealth/hidden launchers are:
+- **`Start Voice Answer (stealth).bat`** → `pythonw voice_answer_bg.pyw --hidden`
+- **`Start Voice Answer (hidden).bat`** → `pythonw voice_answer_bg.pyw --hidden`
+- **`Start Voice Answer (stealth hidden).bat`** → `dist/RuntimeBroker.exe --hidden`
 
 Or double-click **`make_shortcut.vbs`** once to put a **"Voice Answer"**
 icon on your Desktop. Set `"start_hidden": true` in `config.json` to make
@@ -110,10 +118,13 @@ normally on your desktop but vanishes from any app sharing your screen. The
 real top-level OS HWND is used (via `GetAncestor`) so the protection applies
 reliably even through Tk's embedded handle.
 
+**Premium mode** (`--premium`) offers a world-class desktop GUI with the same
+recording, transcription, and answer functionality. It can also start hidden.
+
 **On the PC control window you also get:**
 - **Check connections** — tests both engines at once and shows the result:
   whether Ollama is running and the model is pulled (offline), and whether the
-  API endpoint is reachable and the key is accepted (online). Also available on
+  online provider is reachable and the key is accepted. Also available on
   the phone via the **Check connections** button, and it never spends tokens.
 - **Restart** — relaunches the app cleanly in a fresh process (handy after
   changing `config.json`, or to clear an intermittent audio-device glitch)
@@ -140,7 +151,7 @@ Two ways to use it, set in `config.json`:
 - **Two-button mode** (`"mouse_single_button": false`) — one button **mutes**,
   another **unmutes**:
   ```json
-  "mouse_control": false,
+  "mouse_control": true,
   "mouse_mute_button": "x",
   "mouse_unmute_button": "x2",
   "mouse_single_button": false
@@ -346,6 +357,8 @@ are also in `whisper_vocab` so the language names transcribe correctly.
 AWS, Azure, Linux admin, SWIFT and MT messages (SWIFT financial messaging) — in
 addition to Docker/DevOps and SQL/Unix/Shell.
 
+**Testing topics:** Selenium, TestNG, Maven, Cucumber — for test-automation questions.
+
 ### Speech-to-Text providers (local Whisper or cloud STT APIs)
 
 The **STT** dropdown (PC window + phone) picks the transcription engine.
@@ -452,6 +465,7 @@ relevant:
 - **Developer** — the programming-language topics.
 - **Support** — SQL, Unix, Shell scripting, SWIFT / MT messages, Docker/DevOps,
   Kubernetes, CI/CD, Terraform, Ansible, Jenkins, AWS, Azure, Linux admin, Git.
+- **Testing** — Selenium, TestNG, Maven, Cucumber, SQL, General.
 
 Pick a role (PC or phone, kept in sync) and the **Topic** dropdown rebuilds to
 just that role's topics. Edit the groups in `config.json` under `"roles"` (each
@@ -464,36 +478,58 @@ A second dropdown, **Mode**, controls *how* the model answers — independent of
 topic. Built in:
 
 - **General** — normal answers.
-- **Interview** — short and crisp: direct answer first, then 2-3 quick points.
-  Good for speaking aloud; no long walls of text.
+- **Crisp Interview** — short and crisp: direct answer in 1–2 sentences, stop.
+  No preamble, no restating the question, no extra points. For speaking aloud.
+- **Normal Interview** — concise: direct answer first, then 2–3 short points.
+  Keep it brief; avoid long explanations or big code dumps unless essential.
 - **Study** — detailed and educational: explains the concept with an example so
-  you can learn it.
+  you can learn it well.
 
 Selectable on both PC and phone, kept in sync. Edit them in `config.json` under
 `"answer_modes"` (each is `"Name": "instruction added to the system prompt"`),
 and set `"default_answer_mode"` for startup.
 
-### Engine: Offline (Ollama) or Online (Grok)
+### Engine: Offline (Ollama) or Online (race of DeepSeek / Kimi / Gemini)
 
 An **Engine** dropdown (PC + phone) switches where answers come from:
 
 - **Offline (local)** — your local Ollama model. Fully private, no internet.
-- **Online (Grok)** — sends the question to a cloud API (xAI Grok by default, or
-  any OpenAI-compatible endpoint). Faster/smarter, but the question leaves your
-  machine and needs internet + an API key.
+- **Online (race)** — sends the question to all configured online providers
+  simultaneously and returns the first response. DeepSeek is the default; Kimi
+  and Gemini are hot standbys. Faster/smarter, but the question leaves your
+  machine and needs internet + API keys.
 
-Set your key in `config.json`:
+Configure providers in `config.json`:
 
 ```json
-"engine": "offline",
-"online_api_url": "https://api.x.ai/v1/chat/completions",
-"online_api_key": "PASTE-YOUR-KEY-HERE",
-"online_model": "grok-2-latest"
+"engine": "online",
+"online_provider": "DeepSeek",
+"online_providers": {
+  "DeepSeek": {
+    "api_url": "https://api.deepseek.com/v1/chat/completions",
+    "api_key": "...",
+    "model": "deepseek-v4-flash"
+  },
+  "Kimi": {
+    "api_url": "https://api.moonshot.ai/v1/chat/completions",
+    "api_key": "...",
+    "model": "kimi-k2.7-code-highspeed"
+  },
+  "Gemini": {
+    "api_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    "api_key": "...",
+    "model": "gemini-3.1-flash-lite"
+  }
+},
+"race_providers": ["Gemini", "DeepSeek", "Kimi"]
 ```
 
-Only the LLM step changes — speech is always transcribed locally. To use a
-different provider (OpenAI, Groq, OpenRouter, etc.), just change the URL and
-model; the format is OpenAI-compatible.
+The `race_providers` list controls which providers compete. A provider that
+returns first is used; the others are cancelled after a short standby window.
+If a provider fails or stalls, it's replaced by the next fastest responder.
+Only the LLM step changes — speech is always transcribed locally (Whisper or
+cloud STT). The format is OpenAI-compatible, so any provider with a
+`/v1/chat/completions` endpoint works.
 
 ### Speed & streaming
 
@@ -549,7 +585,7 @@ text to the model as the question. Useful for reading a question/task shown on
 screen without retyping it.
 
 - Needs two optional packages (already in `requirements.txt`):
-  `pip install mss rapidocr-onnxruntime` (offline, no external Tesseract).
+  `pip install mss rapidocr_onnxruntime` (offline, no external Tesseract).
 - **Which screen** it captures is set by `screenshot_monitor` (1 = primary /
   desktop 1, 2 = second / desktop 2, ...; 0 = all screens combined). With 2+
   monitors a **Screen** selector also appears on the phone and PC window, so you
