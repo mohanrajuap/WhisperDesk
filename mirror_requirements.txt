@@ -15,5 +15,6 @@ Pillow>=10.0
 PyAudioWPatch>=0.2.12.7
 numpy>=1.24
 
-# Tray icon + menu (without it, the module falls back to a small window)
+# Optional tray icon + menu for `mirror.bat --tray`. Not needed for the
+# default headless mode (without it, --tray falls back to a small window).
 pystray>=0.19

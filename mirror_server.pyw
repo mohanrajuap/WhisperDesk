@@ -1,15 +1,18 @@
-"""Screen Mirror - a standalone, visible LAN screen + audio viewer.
+"""Screen Mirror - a standalone LAN screen + audio viewer.
 
 An independent module: it does not import or modify voice_answer_bg.pyw and
 shares nothing with it. Launch with mirror.bat (or `python mirror_server.pyw`
-to keep a console). Stop by closing its indicator window (or Ctrl+C in console
-mode).
+to keep a console).
 
-Transparency is built in on purpose: while sharing, a tray icon labelled
-"Screen Mirror - ACTIVE" stays in the notification area (its menu shows the
-URL, the viewer count and Stop). It is a plainly named process doing a plainly
-visible thing - no disguise, and no attempt to hide from monitoring or
-screen-share software.
+By default there is no tray icon and no window: the server runs quietly in
+the background and writes the address to MIRROR_URL.txt. Stop it with
+stop_mirror.bat, or press Ctrl+C if it was started from a console. Pass
+--tray for the old tray icon (address, viewer count, Stop menu), or --window
+for the always-on-top indicator window.
+
+Even without an indicator this is a plainly named process doing a plainly
+named thing: ordinary pythonw.exe, normal log, and no attempt to hide from
+monitoring or screen-share software.
 
 What it serves (on your Wi-Fi only):
     /            page with a live view of the chosen monitor + audio button
@@ -666,9 +669,11 @@ def run_gui(mirror, url, httpd):
 
 
 def run_console(mirror, addr, httpd):
+    # Also serves as the default headless mode: under pythonw _say() is a
+    # no-op, so nothing appears on screen and stop_mirror.bat is the stop path.
     _say("Screen Mirror is sharing this PC's screen on your Wi-Fi.")
     _say("Open on your phone: " + addr)
-    _say("Press Ctrl+C to stop.")
+    _say("Stop with stop_mirror.bat (or Ctrl+C here).")
     try:
         while not mirror.stop.wait(0.5):
             pass
@@ -681,7 +686,8 @@ def run_console(mirror, addr, httpd):
 
 
 def _say(msg):
-    # pythonw has no stdout; the tray icon is the indicator in that case.
+    # pythonw has no stdout. In the default headless mode there is no
+    # on-screen indicator either; the log and MIRROR_URL.txt are the record.
     if sys.stdout is not None:
         try:
             print(msg)
@@ -721,7 +727,7 @@ def main(argv=None):
 
     ap = argparse.ArgumentParser(
         description="Screen Mirror - share this PC's screen on your Wi-Fi "
-                    "(visible and standalone; not hidden from anything).")
+                    "(standalone; no indicator unless --tray or --window).")
     ap.add_argument("--port", type=int, default=8700,
                     help="HTTP port (default 8700)")
     ap.add_argument("--monitor", type=int, default=1,
@@ -734,8 +740,16 @@ def main(argv=None):
     ap.add_argument("--max-width", type=int, default=1600,
                     help="downscale frames to this width; 0 = full size "
                          "(default 1600)")
-    ap.add_argument("--no-gui", action="store_true",
-                    help="console mode: no tray icon (use with python.exe)")
+    ui = ap.add_mutually_exclusive_group()
+    ui.add_argument("--tray", action="store_true",
+                    help="show a tray icon (Copy address / Open / Stop); "
+                         "off by default")
+    ui.add_argument("--window", action="store_true",
+                    help="show a small always-on-top indicator window "
+                         "instead of a tray icon")
+    ui.add_argument("--no-gui", action="store_true",
+                    help="no indicator (the default); use with python.exe to "
+                         "keep console messages")
     ap.add_argument("--show-url", action="store_true",
                     help="open MIRROR_URL.txt in Notepad when the mirror starts")
     ap.add_argument("--no-audio", action="store_true",
@@ -787,16 +801,24 @@ def main(argv=None):
     threading.Thread(target=httpd.serve_forever, name="mirror-http",
                      daemon=True).start()
 
-    if args.no_gui:
-        _say("Screen Mirror - console mode, Ctrl+C to stop.")
-        run_console(mirror, addr, httpd)
-    else:
+    if args.show_url and not args.tray:
+        try:
+            subprocess.Popen(["notepad.exe", URL_PATH])
+        except OSError:
+            log.exception("could not open Notepad")
+
+    if args.tray:
         try:
             run_tray(mirror, addr, url, httpd, show_url=args.show_url)
         except ImportError:
             log.warning("pystray is not installed - using the indicator window")
             _say("Screen Mirror - tray library missing, showing a window instead.")
             run_gui(mirror, url, httpd)
+    elif args.window:
+        run_gui(mirror, url, httpd)
+    else:
+        # Default: no tray icon, no window.
+        run_console(mirror, addr, httpd)
     log.info("mirror stopped")
     return 0
 

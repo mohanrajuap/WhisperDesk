@@ -8,7 +8,7 @@ can be installed and used on its own with `mirror_requirements.txt`.
 
 | File | Purpose |
 |------|---------|
-| `mirror_server.pyw` | The whole module: capture, HTTP server, tray icon |
+| `mirror_server.pyw` | The whole module: capture, HTTP server, optional tray/window indicator |
 | `mirror.bat` | Launcher (`pythonw mirror_server.pyw`, passes arguments) |
 | `stop_mirror.bat` | Force-stop script (PowerShell process detection, no WMIC) |
 | `mirror_requirements.txt` | Dependencies for this module only |
@@ -25,17 +25,22 @@ Requires Windows 10/11 and Python 3.10+ (tested on 3.13).
 
 ## Run
 
-Double-click **`mirror.bat`**. A tray icon labelled **"Screen Mirror - ACTIVE"**
-appears in the notification area (no window, no taskbar entry).
+Double-click **`mirror.bat`**. It starts in the background with **no tray
+icon and no window** (and no taskbar entry). The address is written to
+`MIRROR_URL.txt`.
 
 Open the address from `MIRROR_URL.txt` (e.g. `192.168.0.112:8700`) on your
 phone — same Wi-Fi. The browser adds `http://` itself.
 
-**Stop:** tray icon menu → *Stop sharing*, or run **`stop_mirror.bat`**, which
-force-kills only this module (matches python/pythonw running
-`mirror_server.pyw`; nothing else is touched).
+**Stop:** run **`stop_mirror.bat`**, which force-kills only this module
+(matches python/pythonw running `mirror_server.pyw`; nothing else is touched).
+If you started it from a console with `python mirror_server.pyw`, Ctrl+C also
+stops it.
 
-### Tray menu
+**Want a visible indicator?** Start with `mirror.bat --tray` for the tray icon
+and menu below, or `mirror.bat --window` for a small always-on-top window.
+
+### Tray menu (only with `--tray`)
 
 | Item | Action |
 |------|--------|
@@ -50,9 +55,11 @@ The tooltip updates every 2 s with the live viewer count and address.
 
 ```
 mirror.bat --port 8700 --monitor 1 --quality 70 --fps 8 --max-width 1600
-mirror.bat --show-url     also open MIRROR_URL.txt in Notepad at startup
+mirror.bat --show-url     open MIRROR_URL.txt in Notepad at startup
 mirror.bat --no-audio     screen only (no loopback capture)
-mirror.bat --no-gui       console mode (run with python.exe to see logs)
+mirror.bat --tray         show the tray icon + menu (off by default)
+mirror.bat --window       small always-on-top indicator window instead
+mirror.bat --no-gui       accepted for compatibility (same as the default)
 ```
 
 - `--monitor` — `1` = primary (default), `0` = all screens combined, `2+` = other monitors.
@@ -71,7 +78,7 @@ mirror.bat --no-gui       console mode (run with python.exe to see logs)
 | `/status` | JSON: `viewers`, `monitor`, `fps`, `quality`, `audio`, `audio_rate`, `audio_device` |
 
 No authentication: anyone on your Wi-Fi who can reach the address can view
-while the tray icon is showing. LAN only — nothing is exposed to the internet.
+while the server is running. LAN only — nothing is exposed to the internet.
 
 ## How it works
 
@@ -116,10 +123,12 @@ while the tray icon is showing. LAN only — nothing is exposed to the internet.
 
 ## Design notes (intentional)
 
-- The tray icon is the on-PC indicator that sharing is active. This module
-  deliberately has **no disguise and no concealment**: plain `pythonw.exe`
-  process name, normal tray presence, no screen-capture exclusion, no hiding
-  from monitoring or screen-share tools. Keep it that way when extending.
+- **No indicator by default.** `mirror.bat` starts the module with no tray
+  icon and no window; `--tray` restores the notification-area icon and menu,
+  and `--window` shows the small indicator window instead. In every mode the
+  module stays a plainly named process (`pythonw.exe`, normal log, no
+  screen-capture exclusion, no hiding from monitoring or screen-share tools).
+  Keep it that way when extending.
 - Process identification: it runs as `pythonw.exe` with command line
   `pythonw  mirror_server.pyw` (Task Manager → Details → enable "Command
   line" column). `stop_mirror.bat` matches name + command line, so it never
@@ -127,9 +136,12 @@ while the tray icon is showing. LAN only — nothing is exposed to the internet.
 
 ## Troubleshooting
 
-- **Tray icon missing / nothing happens on launch:** check `mirror.log`.
-  If `pystray` is missing the module falls back to a small indicator window
-  (warned in the log).
+- **Nothing seems to happen on launch:** expected in the default mode — there
+  is no tray icon or window. Check `mirror.log` and `MIRROR_URL.txt`; stop it
+  with `stop_mirror.bat`. Start with `--tray` or `--window` for a visible
+  indicator.
+- **No tray icon with `--tray`:** `pystray` is missing, so the module falls
+  back to the small indicator window (warned in the log).
 - **"cannot listen on port 8700" message box:** something else holds the
   port. Close it or pass `--port 8701` (remember the new address goes to
   `MIRROR_URL.txt`).
