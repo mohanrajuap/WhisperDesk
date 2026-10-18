@@ -18,3 +18,7 @@ onnxruntime>=1.16
 # screenshot-OCR feature is simply unavailable (everything else still works).
 mss>=9.0.1
 rapidocr-onnxruntime>=1.3.0; python_version < "3.12"
+
+# Tray icon for the standalone Screen Mirror module (mirror.bat).
+# Without it, mirror_server.pyw falls back to a small indicator window.
+pystray>=0.19

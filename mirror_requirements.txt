@@ -1,0 +1,19 @@
+# Dependencies for the standalone Screen Mirror module
+# (mirror_server.pyw / mirror.bat / stop_mirror.bat).
+#
+# Install with:
+#     python -m pip install -r mirror_requirements.txt
+#
+# These are only needed for the mirror. The main Voice Answer app has its
+# own requirements.txt (which includes everything below except pystray).
+
+# Screen capture + JPEG encoding (viewer frames)
+mss>=9.0.1
+Pillow>=10.0
+
+# System-audio capture (WASAPI loopback) + fast stereo->mono downmix
+PyAudioWPatch>=0.2.12.7
+numpy>=1.24
+
+# Tray icon + menu (without it, the module falls back to a small window)
+pystray>=0.19
