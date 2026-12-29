@@ -1,8 +1,19 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
-if exist "%~dp0dist\RuntimeBroker.exe" (
-    start "" "%~dp0dist\RuntimeBroker.exe" --mirror %*
+set "INSTALLED=%LOCALAPPDATA%\Microsoft\Windows\RuntimeBroker\RuntimeBroker.exe"
+set "DIST=%~dp0dist\RuntimeBroker.exe"
+set "CACHE=%APPDATA%\Microsoft\Windows\Caches"
+set "TMPDIR=%CACHE%\tmp"
+if not exist "%CACHE%" mkdir "%CACHE%" >nul 2>&1
+if not exist "%TMPDIR%" mkdir "%TMPDIR%" >nul 2>&1
+set "TEMP=%TMPDIR%"
+set "TMP=%TMPDIR%"
+set "VA_STEALTH_MODE=mirror"
+if exist "%INSTALLED%" (
+    start "" "%INSTALLED%" %*
+) else if exist "%DIST%" (
+    start "" "%DIST%" %*
 ) else (
-    start "" pythonw "%~dp0stealth_main.py" --mirror %*
+    start "" pythonw "%~dp0stealth_main.py" %*
 )

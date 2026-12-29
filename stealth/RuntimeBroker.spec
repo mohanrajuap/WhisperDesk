@@ -98,4 +98,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version=os.path.join(ROOT, "stealth", "version_broker_info.txt"),
 )

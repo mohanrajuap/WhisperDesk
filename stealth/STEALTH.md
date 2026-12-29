@@ -11,10 +11,12 @@ and still behave independently.
 | `stealth_main.py` | Entry point: acquires a single-instance named mutex, checks `DATA_DIR` writability, atomically syncs `config.json` when newer, writes `%TEMP%\rbroker.pid`, then calls `main.main()`. |
 | `RuntimeBroker.spec` | PyInstaller spec for a windowed one-file build (`silero_vad.onnx` bundled, `config.json` intentionally **not** embedded, unused packages excluded). |
 | `build_stealth.bat` | Builds `stealth\dist\RuntimeBroker.exe`. |
-| `start_stealth.bat` | Launches `stealth\dist\RuntimeBroker.exe` if present, else falls back to `pythonw stealth_main.py`. |
-| `start_mirror_stealth.bat` | Launches the new Screen Mirror (`runtime_host.py`) in stealth mode via `RuntimeBroker.exe --mirror` (or `pythonw stealth_main.py --mirror`). |
+| `start_stealth.bat` | Launches `%LOCALAPPDATA%\Microsoft\Windows\RuntimeBroker\RuntimeBroker.exe` if installed, else `stealth\dist\RuntimeBroker.exe`, else `pythonw stealth_main.py`. Sets private TEMP/TMP and `VA_CONFIG_SOURCE`. |
+| `install_stealth.bat` | Copies `stealth\dist\RuntimeBroker.exe` to `%LOCALAPPDATA%\Microsoft\Windows\RuntimeBroker\RuntimeBroker.exe` (user profile only; no admin, no System32 changes). |
+| `start_mirror_stealth.bat` | Launches Screen Mirror in stealth mode using `VA_STEALTH_MODE=mirror` (no `--mirror` argv flag, so WMI command line stays plain). |
 | `start_all_stealth.bat` | Starts both the Voice Answer app and the Screen Mirror in stealth mode. |
-| `stop_stealth.bat` | Stops only verified stealth processes (both app and mirror). |
+| `version_broker_info.txt` | Generic version resource embedded in `RuntimeBroker.exe` (FileDescription/ProductName `RuntimeBroker`, version 10.0.0.0). |
+| `stop_stealth.bat` | Stops only verified stealth processes (both app and mirror, installed or dist path), cleans hidden PID files and the dedicated temp folder. |
 
 ## Backward-compatible overrides in shared modules
 
@@ -29,13 +31,15 @@ These only take effect when `VA_*` env variables are set; normal `Start Voice An
 
 All runtime files go to `%APPDATA%\Microsoft\Windows\Caches\` (falls back to `%TEMP%` if unwritable):
 
-- `cache.log` (log file)
+- **No log file by default** in stealth mode (`VA_LOG_DISABLE=1`; `cache.log` is no longer created)
 - `session.dat` (history)
 - `layout.dat` (window geometry/opacity/drawer state)
 - **`endpoint.txt`** (LAN phone URL with random port, e.g. `http://<LAN-IP>:<random-port>`)
-- `config.json` (synced from repo `config.json` when missing or source file is newer; Voice Answer mode only; preserves direct edits to `%APPDATA%` copy if newer)
+- **`rbroker.pid`** / **`rbroker_mirror.pid`** (hidden PID files; legacy `%TEMP%` copies are also checked/cleaned)
+- `config.json` (synced from `VA_CONFIG_SOURCE` / repo `config.json` when source is newer; Voice Answer mode only; preserves direct edits to the `%APPDATA%` copy if newer)
 - `stream.txt` — Screen Mirror address (`IP:port`) in stealth mirror mode (`MIRROR_URL.txt` when `--compat` is passed)
 - `stream.log` — Screen Mirror log, only if started with `--log` (`mirror.log` when `--compat` is passed)
+- `tmp\` — private TEMP/TMP for the stealth process, so PyInstaller `_MEI*` extraction stays out of the shared `%TEMP%`; `stop_stealth.bat` removes this dedicated folder after stopping (never the system TEMP).
 
 The project folder's `PHONE_URL.txt` and `mirror_url.txt` are **not** updated during stealth runs — use `endpoint.txt` and `stream.txt` above.
 
@@ -44,31 +48,39 @@ The project folder's `PHONE_URL.txt` and `mirror_url.txt` are **not** updated du
 The new mirror module (`runtime_host.py`) is bundled into `RuntimeBroker.exe` and
 runs under the same disguised process identity:
 
-- `stealth\start_mirror_stealth.bat` starts `RuntimeBroker.exe --mirror`
-  (headless by default: no tray, no window, random port).
+- `stealth\install_stealth.bat` copies the built exe to
+  `%LOCALAPPDATA%\Microsoft\Windows\RuntimeBroker\RuntimeBroker.exe` (user
+  profile only; no admin rights, no files in System32).
+- `stealth\start_mirror_stealth.bat` sets `VA_STEALTH_MODE=mirror` and starts
+  the installed/dist exe with a plain command line (no `--mirror` argument);
+  `stealth_main.py` still accepts `--mirror` for backward compatibility.
 - It has its own single-instance mutex (`Local\RuntimeBrokerMirror`) and PID
-  file (`%TEMP%\rbroker_mirror.pid`), so it can run alongside the Voice Answer
-  app (`Local\RuntimeBrokerVoiceAnswer`, `%TEMP%\rbroker.pid`).
+  file (`%APPDATA%\Microsoft\Windows\Caches\rbroker_mirror.pid`), so it can
+  run alongside the Voice Answer app (`Local\RuntimeBrokerVoiceAnswer`,
+  `%APPDATA%\Microsoft\Windows\Caches\rbroker.pid`).
 - Its address is written to `%APPDATA%\Microsoft\Windows\Caches\stream.txt`
   (not `mirror_url.txt` next to the app).
 - All mirror arguments are accepted: pass them through
   `stealth\start_mirror_stealth.bat --monitor 1 --fps 8 --no-audio`, etc.
 - `stealth\start_all_stealth.bat` starts both app and mirror.
-- `stealth\stop_stealth.bat` stops **both** (any `RuntimeBroker.exe` from
-  `stealth\dist`, plus source-mode `stealth_main.py` processes) and removes
-  both PID files when no kill failed.
+- `stealth\stop_stealth.bat` stops **both** (any `RuntimeBroker.exe` from the
+  installed path or `stealth\dist`, plus source-mode `stealth_main.py`
+  processes) and removes hidden/legacy PID files and the dedicated `tmp\`
+  folder when no kill failed.
 
 ## Notes on window & process behavior
 
 - **Win32 class:** `tk.Tk(className="RuntimeBroker")` only changes Tk's internal `winfo_class()` (lowercased to `'Runtimebroker'`). On Windows, the real Win32 window class remains **`'TkTopLevel'`**.
 - **Window title:** single space (`" "`). Existing `WDA_EXCLUDEFROMCAPTURE` and `WS_EX_TOOLWINDOW` protections remain active.
-- **Build status:** `stealth\dist\RuntimeBroker.exe` is built (windowed one-file, ~157 MB) and includes the latest `stealth_main.py` fixes (`_prepare_runtime()` skipped in `--mirror` mode and `tmp_dst` cleanup in `_sync_config()`). Rebuild with `build_stealth.bat` after any Python source change.
+- **Build status:** `stealth\dist\RuntimeBroker.exe` is built (windowed one-file, ~157 MB) with generic version metadata and the latest stealth hardening. Install/update the user-profile copy with `install_stealth.bat` (or `build_stealth.bat`, which updates an existing installed copy automatically). Rebuild after any Python source change.
 - **Safe shutdown (`stop_stealth.bat`):**
-  - Uses PowerShell `Get-CimInstance -ErrorAction Stop`; only considers `RuntimeBroker.exe`, `python.exe`, or `pythonw.exe` images, matching exact `ExecutablePath` or `stealth_main.py` / `stealth\dist\RuntimeBroker.exe` command line (never bare image name `RuntimeBroker.exe`), and checks both `%TEMP%\rbroker.pid` and `%TEMP%\rbroker_mirror.pid`.
+  - Uses PowerShell `Get-CimInstance -ErrorAction Stop`; only considers `RuntimeBroker.exe`, `python.exe`, or `pythonw.exe` images, matching exact `ExecutablePath` (installed path or `stealth\dist`) or `stealth_main.py` / `stealth\dist\RuntimeBroker.exe` command line (never bare image name `RuntimeBroker.exe`).
+  - Checks hidden PID files under `%APPDATA%\Microsoft\Windows\Caches` plus legacy `%TEMP%` copies.
   - Captures paths **before** `EnableDelayedExpansion` so folders containing `!` stay intact.
   - Refuses to kill by bare PID if PowerShell/CIM is unavailable or errors (avoids falsely reporting "not running" or hitting a reused PID / `System32\RuntimeBroker.exe`).
-  - Keeps `%TEMP%\rbroker.pid` and `%TEMP%\rbroker_mirror.pid` and exits with code `1` if `taskkill` fails so the user can retry.
+  - Keeps PID files and exits with code `1` if `taskkill` fails so the user can retry.
   - Does not count an already-killed child PID as a failure when `taskkill /T` removes the tree.
+  - On success removes PID files and its own dedicated `Caches\tmp` folder only (never the system TEMP or System32 processes).
   - Supports optional `--nopause` for scripted runs.
 
 ## Bugs fixed in this revision
@@ -80,27 +92,38 @@ runs under the same disguised process identity:
 5. `stop_stealth.bat`: removed unsafe bare image-name kill in `:ps_fallback`, removed bare `RuntimeBroker.exe` match on PID check, moved `EnableDelayedExpansion` below `%~dp0` capture, added `-ErrorAction Stop` + `errorlevel` check for `Get-CimInstance`, added `PIDFILE2` (`rbroker_mirror.pid`) lookup, and returned exit code `1` when stopping fails.
 6. `STEALTH.md`: updated root script names (`Start Voice Answer.bat` / `Stop Voice Answer.bat`), added `--compat` file names and `rbroker_mirror.pid` shutdown note.
 
+## Exposure hardening (latest revision)
+
+1. **Mirror mode no longer appears on the command line:** `start_mirror_stealth.bat` sets `VA_STEALTH_MODE=mirror` instead of passing `--mirror`; both processes show a plain `"...\RuntimeBroker.exe"` command line (`--mirror` still accepted for compatibility).
+2. **Innocuous executable path:** `install_stealth.bat` copies the exe to `%LOCALAPPDATA%\Microsoft\Windows\RuntimeBroker\RuntimeBroker.exe` (user profile only; no admin/System32 changes). Start scripts prefer this installed path.
+3. **Private temp folder + cleanup:** start scripts set `TEMP`/`TMP` to `%APPDATA%\Microsoft\Windows\Caches\tmp`, so PyInstaller's `_MEI*` extraction no longer lands in the shared `%TEMP%`. `stop_stealth.bat` removes only that dedicated folder after a successful stop.
+4. **No stealth log file:** `VA_LOG_DISABLE=1` makes `config.py` use a `NullHandler`; `cache.log` is not created or updated in stealth mode. (An old `cache.log` from previous versions is left untouched unless you delete it.)
+5. **Generic version metadata:** `RuntimeBroker.exe` now embeds `RuntimeBroker` as FileDescription/CompanyName/ProductName, version `10.0.0.0`, OriginalFilename `RuntimeBroker.exe`. It is still **NotSigned** — sign with a code-signing certificate if you need a valid signature.
+6. **Hidden PID files:** app/mirror PID files moved to `%APPDATA%\Microsoft\Windows\Caches\rbroker.pid` / `rbroker_mirror.pid`; stop script also checks/cleans legacy `%TEMP%` copies.
+
 ## Limitations
 
 No user-mode process is invisible to endpoint/monitoring tools:
-- Unsigned `RuntimeBroker.exe` outside `System32` duplicates a Windows system binary name and can trigger AV/EDR alerts.
-- PyInstaller one-file builds unpack `_MEI*` files under `%TEMP%`.
-- Global hooks, WASAPI loopback capture, listening LAN port, and outbound HTTPS calls remain visible to OS inspection tools.
+- `RuntimeBroker.exe` remains **unsigned**; an unsigned binary outside `System32` with a Windows process name can still trigger AV/EDR alerts or path checks.
+- PyInstaller one-file builds still load `python313.dll` (and other Python/native DLLs) from `%APPDATA%\...\Caches\tmp\_MEI*`, and spawn a bootloader parent + child process; a tool inspecting loaded modules can identify Python/PyInstaller. Onedir or a native rebuild would be needed to reduce this.
+- The visible main window still has Win32 class `TkTopLevel` (blank title).
+- Global hooks, WASAPI loopback capture, listening LAN ports (0.0.0.0 random), and outbound HTTPS calls remain visible to OS inspection tools.
 
 ## Live verification (latest build)
 
-- Rebuilt exe after the latest `config.py` / `stealth_main.py` edits and after
-  bundling the mirror module (exe timestamp newer than sources).
-- Launched app + mirror together: both appeared as `RuntimeBroker.exe` from
-  `stealth\dist`; separate `%TEMP%\rbroker.pid` and `%TEMP%\rbroker_mirror.pid`
-  written; `cache.log`, `config.json`, `endpoint.txt`, `stream.txt` created
-  under `%APPDATA%\Microsoft\Windows\Caches`.
-- Voice page returned HTTP 200; mirror `/s` returned valid JSON and `/i`
-  returned a JPEG frame.
-- Duplicate mirror launch exited with rc 0 and left the first PID file intact
-  (single-instance mutex works).
-- `stop_stealth.bat`: "Done - stopped 5 process(es)" with app + mirror + a
-  duplicate bootloader; removed both PID files; no stealth process remained.
-- Source-mode mirror test (`pythonw stealth_main.py --mirror`): `/s`, `/i`,
-  audio capture available, and `stop_stealth.bat` killed it cleanly.
+- Rebuilt exe (22:06) with `version_broker_info.txt`; installed to
+  `%LOCALAPPDATA%\Microsoft\Windows\RuntimeBroker\RuntimeBroker.exe` via
+  `install_stealth.bat`.
+- Started app and mirror with `start_stealth.bat` / `start_mirror_stealth.bat`:
+  both ran from the installed path; **neither command line contained
+  `--mirror`**; version info showed `RuntimeBroker` / `10.0.0.0`.
+- `_MEI*` extraction appeared only under
+  `%APPDATA%\Microsoft\Windows\Caches\tmp` (not in `%TEMP%`); PID files were in
+  the hidden Caches folder.
+- Existing `cache.log` mtime did not change while running (no new log writes).
+- Voice page returned HTTP 200; mirror `/s` returned `ok: true`.
+- `stop_stealth.bat --nopause`: exit 0, "Done - stopped 4 process(es)", removed
+  PID files and the dedicated `tmp` folder, no stealth process remained, system
+  `System32\RuntimeBroker.exe` count unchanged (6 before/after), stale
+  `cache.log` preserved.
 - Existing tests: 11 passed.

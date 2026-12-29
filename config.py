@@ -72,24 +72,30 @@ WINDOW_CLASS = os.environ.get("VA_WINDOW_CLASS", "Tk")
 WEB_RANDOM_PORT = os.environ.get("VA_RANDOM_PORT", "").strip().lower() in (
     "1", "true", "yes", "on"
 )
+LOG_DISABLE = os.environ.get("VA_LOG_DISABLE", "").strip().lower() in (
+    "1", "true", "yes", "on"
+)
 
 # Configure rotating log once in DATA_DIR (never crash import if unwritable).
 _log_path = os.path.join(DATA_DIR, LOG_NAME)
 log = logging.getLogger("voice_answer")
 if not log.handlers:
     _handler = None
-    try:
-        _handler = RotatingFileHandler(
-            _log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
-        )
-    except OSError:
+    if LOG_DISABLE:
+        _handler = logging.NullHandler()
+    else:
         try:
-            _fallback_log = os.path.join(tempfile.gettempdir(), LOG_NAME)
             _handler = RotatingFileHandler(
-                _fallback_log, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+                _log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
             )
         except OSError:
-            _handler = logging.NullHandler()
+            try:
+                _fallback_log = os.path.join(tempfile.gettempdir(), LOG_NAME)
+                _handler = RotatingFileHandler(
+                    _fallback_log, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+                )
+            except OSError:
+                _handler = logging.NullHandler()
     _handler.setFormatter(
         logging.Formatter("%(asctime)s  %(levelname)s  %(message)s")
     )

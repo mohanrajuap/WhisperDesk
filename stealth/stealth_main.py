@@ -42,12 +42,16 @@ APPDATA = os.environ.get("APPDATA") or os.path.expanduser("~")
 _PREFERRED_DIR = os.path.join(APPDATA, "Microsoft", "Windows", "Caches")
 DATA_DIR = _PREFERRED_DIR if _is_writable_dir(_PREFERRED_DIR) else tempfile.gettempdir()
 
-PID_FILE = os.path.join(tempfile.gettempdir(), "rbroker.pid")
+PID_FILE = os.path.join(DATA_DIR, "rbroker.pid")
 
 
 def _find_source_config():
-    """Prefer the editable repo config next to the exe/project, then bundle."""
+    """Prefer the explicit VA_CONFIG_SOURCE, then repo next to exe/project,
+    then bundle."""
     candidates = []
+    env_src = os.environ.get("VA_CONFIG_SOURCE", "").strip()
+    if env_src:
+        candidates.append(env_src)
     if getattr(sys, "frozen", False):
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
         candidates.append(
@@ -101,6 +105,7 @@ def _prepare_runtime():
     os.environ["VA_WINDOW_TITLE"] = " "
     os.environ["VA_WINDOW_CLASS"] = "RuntimeBroker"
     os.environ["VA_RANDOM_PORT"] = "1"
+    os.environ["VA_LOG_DISABLE"] = "1"
     _sync_config()
 
 
@@ -173,11 +178,12 @@ def _run_mirror(args):
 
 def main():
     args = sys.argv[1:]
-    mirror_mode = "--mirror" in args
+    env_mode = os.environ.get("VA_STEALTH_MODE", "").strip().lower()
+    mirror_mode = env_mode == "mirror" or "--mirror" in args
     if mirror_mode:
         args = [a for a in args if a != "--mirror"]
         mutex_name = "Local\\RuntimeBrokerMirror"
-        pid_file = os.path.join(tempfile.gettempdir(), "rbroker_mirror.pid")
+        pid_file = os.path.join(DATA_DIR, "rbroker_mirror.pid")
     else:
         mutex_name = "Local\\RuntimeBrokerVoiceAnswer"
         pid_file = PID_FILE
