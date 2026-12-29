@@ -30,10 +30,10 @@ if not exist "%INSTALLED%" (
     exit /b 1
 )
 if not exist "%CACHE%" mkdir "%CACHE%" >nul 2>&1
-> "%CACHE%\config_source.txt" echo %REPO%\config.json 2>nul
+2>nul > "%CACHE%\config_source.txt" echo %REPO%\config.json
 if errorlevel 1 (
     if not exist "%DATAFB%" mkdir "%DATAFB%" >nul 2>&1
-    > "%DATAFB%\config_source.txt" echo %REPO%\config.json
+    2>nul > "%DATAFB%\config_source.txt" echo %REPO%\config.json
 )
 echo Installed stealth launcher to: %INSTALLED%
 echo (User-profile folder only; nothing in System32 or system folders is touched.)
