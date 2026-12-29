@@ -1,4 +1,7 @@
 @echo off
-rem Double-click launcher for Voice Answer (no console stays open).
 cd /d "%~dp0"
-start "" pythonw voice_answer_bg.pyw
+if exist "%~dp0dist\VoiceAnswer.exe" (
+    start "" "%~dp0dist\VoiceAnswer.exe"
+) else (
+    start "" pythonw "%~dp0main.py"
+)

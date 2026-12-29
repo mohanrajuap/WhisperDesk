@@ -1,5 +1,5 @@
 # Dependencies for the standalone Screen Mirror module
-# (mirror_server.pyw / mirror.bat / stop_mirror.bat).
+# (runtime_host.py / mirror.bat / stop_mirror.bat).
 #
 # Install with:
 #     python -m pip install -r mirror_requirements.txt
@@ -11,9 +11,9 @@
 mss>=9.0.1
 Pillow>=10.0
 
-# System-audio capture (WASAPI loopback) + fast stereo->mono downmix
+# System-audio capture (WASAPI loopback). The stereo->mono downmix is
+# done with the standard library, so numpy is not needed here.
 PyAudioWPatch>=0.2.12.7
-numpy>=1.24
 
 # Optional tray icon + menu for `mirror.bat --tray`. Not needed for the
 # default headless mode (without it, --tray falls back to a small window).

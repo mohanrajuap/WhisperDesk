@@ -1,24 +1,22 @@
+# Voice Answer (D:\voice_app_exe) dependencies
+# Install automatically with Setup.bat, or manually:
+#   python -m pip install -r requirements.txt
+
+# Required core dependencies
 PyAudioWPatch>=0.2.12.7
 faster-whisper>=1.0.0
-# Optional GPU acceleration for Whisper (NVIDIA only). With these installed and
-# whisper_device="auto", transcription runs on the GPU (~3-5x faster); without
-# them the app automatically falls back to CPU. Install all three:
-#   pip install nvidia-cublas-cu12 nvidia-cudnn-cu12 nvidia-cuda-runtime-cu12
 requests>=2.31.0
+urllib3>=1.26
 keyboard>=0.13.5
-mouse>=0.7.1
 numpy>=1.24
-# Silero VAD (live-mode voice-activity detection) runs on onnxruntime, using
-# the bundled silero_vad.onnx model. No torch needed. If absent, live mode
-# falls back to the loudness threshold.
 onnxruntime>=1.16
-# Optional - only for the "Screenshot -> Ask" (screen OCR) feature. rapidocr's
-# 1.3+ wheels don't exist for Python 3.13, and the app loads OCR lazily, so the
-# marker skips it on 3.13+ instead of failing the whole install. On 3.13 the
-# screenshot-OCR feature is simply unavailable (everything else still works).
 mss>=9.0.1
+
+# Optional: offline Screenshot -> Ask OCR (wheels exist for Python < 3.12)
 rapidocr-onnxruntime>=1.3.0; python_version < "3.12"
 
-# Optional tray icon for the standalone Screen Mirror module
-# (mirror.bat --tray). The module runs without a tray icon by default.
-pystray>=0.19
+# Optional: GPU acceleration for Whisper on NVIDIA GPUs
+#   python -m pip install nvidia-cublas-cu12 nvidia-cudnn-cu12 nvidia-cuda-runtime-cu12
+
+# Optional: build standalone VoiceAnswer.exe with build.bat
+#   python -m pip install pyinstaller>=6.0

@@ -1,0 +1,1 @@
+%APPDATA%\Microsoft\Windows\Caches\endpoint.txt
