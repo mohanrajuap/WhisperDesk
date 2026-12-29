@@ -7,12 +7,17 @@ Runs the existing app with a disguised process/identity:
     Win32 class remains TkTopLevel on Windows - see STEALTH.md)
   * logs, config, history, window state and PHONE_URL live under
     %APPDATA%\\Microsoft\\Windows\\Caches instead of the app folder
+    (fallback: %LOCALAPPDATA%\\Microsoft\\Windows\\RuntimeBroker\\data,
+    then %TEMP%\\rbdata)
   * phone web server uses a random free port
-  * `--mirror` runs the new Screen Mirror module (runtime_host.py) under the
-    same RuntimeBroker.exe identity, with its address file in the hidden data
-    dir and its own PID file / single-instance mutex
-  * writes %TEMP%\\rbroker.pid (app) or %TEMP%\\rbroker_mirror.pid (mirror)
-    so stop_stealth.bat can kill it reliably
+  * `VA_STEALTH_MODE=mirror` (or legacy `--mirror`) runs the Screen Mirror
+    module (runtime_host.py) under the same RuntimeBroker.exe identity, with
+    its address file in the hidden data dir and its own PID/mutex
+  * writes rbroker.pid / rbroker_mirror.pid inside DATA_DIR (not %TEMP%)
+  * `VA_LOG_DISABLE=1` disables the log file; `VA_LOG_DISABLE=0` (set by
+    `start_stealth.bat --log`) enables it
+  * unhandled main-thread and worker-thread exceptions append to
+    DATA_DIR\\crash.log
 """
 
 import atexit
@@ -20,6 +25,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -46,14 +52,29 @@ _LOCALAPPDATA = os.environ.get("LOCALAPPDATA") or os.path.join(
 _FALLBACK_DIR = os.path.join(
     _LOCALAPPDATA, "Microsoft", "Windows", "RuntimeBroker", "data"
 )
-DATA_DIR = _PREFERRED_DIR if _is_writable_dir(_PREFERRED_DIR) else (
-    _FALLBACK_DIR if _is_writable_dir(_FALLBACK_DIR)
-    else os.path.join(tempfile.gettempdir(), "rbdata")
-)
-if not _is_writable_dir(DATA_DIR):
-    DATA_DIR = _PREFERRED_DIR
+
+
+def _pick_data_dir():
+    for path in (_PREFERRED_DIR, _FALLBACK_DIR):
+        if _is_writable_dir(path):
+            return path
+    tmp_fallback = os.path.join(tempfile.gettempdir(), "rbdata")
+    if _is_writable_dir(tmp_fallback):
+        return tmp_fallback
+    return _PREFERRED_DIR
+
+
+DATA_DIR = _pick_data_dir()
 
 PID_FILE = os.path.join(DATA_DIR, "rbroker.pid")
+
+
+def _read_pointer(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.readline().strip()
+    except OSError:
+        return ""
 
 
 def _find_source_config():
@@ -63,17 +84,13 @@ def _find_source_config():
     env_src = os.environ.get("VA_CONFIG_SOURCE", "").strip()
     if env_src:
         candidates.append(env_src)
-    try:
-        with open(
-            os.path.join(DATA_DIR, "config_source.txt"),
-            "r",
-            encoding="utf-8",
-        ) as f:
-            pointer = f.readline().strip()
+    for pointer_file in (
+        os.path.join(DATA_DIR, "config_source.txt"),
+        os.path.join(_PREFERRED_DIR, "config_source.txt"),
+    ):
+        pointer = _read_pointer(pointer_file)
         if pointer:
             candidates.append(pointer)
-    except OSError:
-        pass
     if getattr(sys, "frozen", False):
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
         candidates.append(os.path.join(exe_dir, "config.json"))
@@ -200,23 +217,47 @@ def _run_mirror(args):
     return runtime_host.main(args)
 
 
-def _write_crash(exc_type, exc, tb):
-    """Write unhandled tracebacks to DATA_DIR\\crash.log (only on a crash)."""
+def _append_crash(where, exc_type, exc, tb):
     try:
         import time
         import traceback
 
         path = os.path.join(DATA_DIR, "crash.log")
         with open(path, "a", encoding="utf-8") as f:
-            f.write("\n[%s] unhandled exception\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+            f.write("\n[%s] unhandled exception (%s)\n"
+                    % (time.strftime("%Y-%m-%d %H:%M:%S"), where))
             traceback.print_exception(exc_type, exc, tb, file=f)
     except Exception:
         pass
+
+
+def _write_crash(exc_type, exc, tb):
+    """Write unhandled main-thread tracebacks to DATA_DIR\\crash.log."""
+    _append_crash("main", exc_type, exc, tb)
     sys.__excepthook__(exc_type, exc, tb)
 
 
+_ORIG_THREAD_HOOK = None
+
+
+def _write_thread_crash(args):
+    """Write unhandled worker-thread tracebacks to DATA_DIR\\crash.log."""
+    _append_crash(
+        "thread %s" % getattr(args, "thread", None),
+        args.exc_type,
+        args.exc_value,
+        args.exc_traceback,
+    )
+    if _ORIG_THREAD_HOOK is not None:
+        _ORIG_THREAD_HOOK(args)
+
+
 def main():
+    global _ORIG_THREAD_HOOK
     sys.excepthook = _write_crash
+    if hasattr(threading, "excepthook"):
+        _ORIG_THREAD_HOOK = threading.excepthook
+        threading.excepthook = _write_thread_crash
     args = sys.argv[1:]
     env_mode = os.environ.get("VA_STEALTH_MODE", "").strip().lower()
     mirror_mode = env_mode == "mirror" or "--mirror" in args

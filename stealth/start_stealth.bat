@@ -16,7 +16,12 @@ if not exist "%TMPDIR%" mkdir "%TMPDIR%" >nul 2>&1
 set "TEMP=%TMPDIR%"
 set "TMP=%TMPDIR%"
 set "VA_CONFIG_SOURCE=%REPO%\config.json"
-> "%CACHE%\config_source.txt" echo %VA_CONFIG_SOURCE%
+set "DATAFB=%LOCALAPPDATA_F%\Microsoft\Windows\RuntimeBroker\data"
+> "%CACHE%\config_source.txt" echo %VA_CONFIG_SOURCE% 2>nul
+if errorlevel 1 (
+    if not exist "%DATAFB%" mkdir "%DATAFB%" >nul 2>&1
+    > "%DATAFB%\config_source.txt" echo %VA_CONFIG_SOURCE%
+)
 set "VA_LOG_DISABLE=1"
 if /i "%~1"=="--log" set "VA_LOG_DISABLE=0"
 if exist "%INSTALLED%" (

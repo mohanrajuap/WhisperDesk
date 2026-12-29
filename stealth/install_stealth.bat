@@ -11,6 +11,7 @@ set "DIST=%~dp0dist\RuntimeBroker.exe"
 set "INSTALL_DIR=%LOCALAPPDATA_F%\Microsoft\Windows\RuntimeBroker"
 set "INSTALLED=%INSTALL_DIR%\RuntimeBroker.exe"
 set "CACHE=%APPDATA_F%\Microsoft\Windows\Caches"
+set "DATAFB=%LOCALAPPDATA_F%\Microsoft\Windows\RuntimeBroker\data"
 if not exist "%DIST%" (
     echo Build first with build_stealth.bat
     pause
@@ -29,7 +30,11 @@ if not exist "%INSTALLED%" (
     exit /b 1
 )
 if not exist "%CACHE%" mkdir "%CACHE%" >nul 2>&1
-> "%CACHE%\config_source.txt" echo %REPO%\config.json
+> "%CACHE%\config_source.txt" echo %REPO%\config.json 2>nul
+if errorlevel 1 (
+    if not exist "%DATAFB%" mkdir "%DATAFB%" >nul 2>&1
+    > "%DATAFB%\config_source.txt" echo %REPO%\config.json
+)
 echo Installed stealth launcher to: %INSTALLED%
 echo (User-profile folder only; nothing in System32 or system folders is touched.)
 pause

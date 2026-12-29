@@ -54,17 +54,17 @@ if !FAILED! EQU 0 (
     del "%PIDFILE2%" >nul 2>&1
     del "%OLDPID1%" >nul 2>&1
     del "%OLDPID2%" >nul 2>&1
-    if !FOUND! GTR 0 (
-        rem Remove only our stealth _MEI* extractions inside the dedicated tmp
-        rem folder, then the folder itself if empty. Never touch other files.
+    rem PowerShell succeeded and no kill failed, so no stealth process is
+    rem running: remove only our _MEI* extractions in the dedicated tmp
+    rem folder (also clears stale ones after a crash), then the folder if
+    rem empty. Never touch other files.
+    if exist "%TMPDIR%" (
+        for /d %%D in ("%TMPDIR%\_MEI*") do rmdir /S /Q "%%D" >nul 2>&1
+        rmdir "%TMPDIR%" >nul 2>&1
         if exist "%TMPDIR%" (
+            ping -n 2 127.0.0.1 >nul
             for /d %%D in ("%TMPDIR%\_MEI*") do rmdir /S /Q "%%D" >nul 2>&1
             rmdir "%TMPDIR%" >nul 2>&1
-            if exist "%TMPDIR%" (
-                ping -n 2 127.0.0.1 >nul
-                for /d %%D in ("%TMPDIR%\_MEI*") do rmdir /S /Q "%%D" >nul 2>&1
-                rmdir "%TMPDIR%" >nul 2>&1
-            )
         )
     )
 )
