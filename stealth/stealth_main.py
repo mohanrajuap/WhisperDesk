@@ -70,6 +70,7 @@ def _sync_config():
     src = _find_source_config()
     if not src:
         return
+    tmp_dst = None
     try:
         if os.path.exists(dst):
             src_mtime = os.path.getmtime(src)
@@ -83,7 +84,12 @@ def _sync_config():
         shutil.copy2(src, tmp_dst)
         os.replace(tmp_dst, dst)
     except OSError:
-        pass
+        if tmp_dst:
+            try:
+                if os.path.exists(tmp_dst):
+                    os.remove(tmp_dst)
+            except OSError:
+                pass
 
 
 def _prepare_runtime():
@@ -177,7 +183,8 @@ def main():
         pid_file = PID_FILE
     if not _acquire_single_instance(mutex_name):
         return
-    _prepare_runtime()
+    if not mirror_mode:
+        _prepare_runtime()
     _write_pid(pid_file)
     atexit.register(_remove_pid, pid_file)
 

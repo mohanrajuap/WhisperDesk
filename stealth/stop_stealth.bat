@@ -18,8 +18,9 @@ set /a FOUND=0
 set /a KILLED=0
 set /a FAILED=0
 
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$exe=$env:STEALTH_EXE; $pf=$env:PIDFILE; $pidVal=$null; if (Test-Path -LiteralPath $pf) { $t=(Get-Content -LiteralPath $pf -ErrorAction SilentlyContinue | Select-Object -First 1); if ($t -match '^\d+$') { $pidVal=[int]$t } }; $seen=@{}; $hits=@(); foreach ($p in (Get-CimInstance Win32_Process)) { $n=[string]$p.Name; $allowed=(($n -ieq 'RuntimeBroker.exe') -or ($n -ieq 'python.exe') -or ($n -ieq 'pythonw.exe')); $hit=$false; if ($allowed) { $ep=[string]$p.ExecutablePath; $cmd=[string]$p.CommandLine; if ($ep -and ($ep -ieq $exe)) { $hit=$true }; if ($cmd -and (($cmd -match 'stealth_main\.py') -or ($cmd -match 'stealth[\\/]dist[\\/]RuntimeBroker\.exe'))) { $hit=$true }; if (($pidVal -ne $null) -and ($p.ProcessId -eq $pidVal) -and (($ep -ieq $exe) -or ($cmd -match 'stealth_main\.py'))) { $hit=$true } }; if ($hit -and -not $seen.ContainsKey($p.ProcessId)) { $seen[$p.ProcessId]=$true; $hits+=$p } }; $o=@('OK'); $hits | ForEach-Object { $o+=($_.ProcessId.ToString() + ' ' + $_.Name) }; $o | Set-Content -Encoding ASCII -LiteralPath $env:OUTFILE" >nul 2>&1
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $exe=$env:STEALTH_EXE; $pidVals=@(); foreach ($pf in @($env:PIDFILE, $env:PIDFILE2)) { if ($pf -and (Test-Path -LiteralPath $pf)) { $t=(Get-Content -LiteralPath $pf -ErrorAction SilentlyContinue | Select-Object -First 1); if ($t -match '^\d+$') { $pidVals+=[int]$t } } }; $procs=Get-CimInstance Win32_Process -ErrorAction Stop; $seen=@{}; $hits=@(); foreach ($p in $procs) { $n=[string]$p.Name; $allowed=(($n -ieq 'RuntimeBroker.exe') -or ($n -ieq 'python.exe') -or ($n -ieq 'pythonw.exe')); $hit=$false; if ($allowed) { $ep=[string]$p.ExecutablePath; $cmd=[string]$p.CommandLine; if ($ep -and ($ep -ieq $exe)) { $hit=$true }; if ($cmd -and (($cmd -match 'stealth_main\.py') -or ($cmd -match 'stealth[\\/]dist[\\/]RuntimeBroker\.exe'))) { $hit=$true }; if (($pidVals -contains $p.ProcessId) -and (($ep -ieq $exe) -or ($cmd -match 'stealth_main\.py'))) { $hit=$true } }; if ($hit -and -not $seen.ContainsKey($p.ProcessId)) { $seen[$p.ProcessId]=$true; $hits+=$p } }; $o=@('OK'); $hits | ForEach-Object { $o+=($_.ProcessId.ToString() + ' ' + $_.Name) }; $o | Set-Content -Encoding ASCII -LiteralPath $env:OUTFILE" >nul 2>&1
 
+if errorlevel 1 goto :ps_fallback
 if not exist "%OUTFILE%" goto :ps_fallback
 
 for /f "usebackq tokens=1,2" %%A in ("%OUTFILE%") do (
@@ -49,7 +50,7 @@ echo Close the process manually from Task Manager ^(Details tab^).
 if exist "%PIDFILE%" type "%PIDFILE%"
 if exist "%PIDFILE2%" type "%PIDFILE2%"
 echo.
-pause
+if /i not "%~1"=="--nopause" pause
 exit /b 1
 
 :report
@@ -58,8 +59,12 @@ if !FOUND! EQU 0 (
     echo Stealth RuntimeBroker was not running.
 ) else if !FAILED! GTR 0 (
     echo Found !FOUND! process^(es^) but failed to stop !FAILED!. Try running as administrator.
+    echo.
+    if /i not "%~1"=="--nopause" pause
+    exit /b 1
 ) else (
     echo Done - stopped !KILLED! process^(es^).
 )
 echo.
-pause
+if /i not "%~1"=="--nopause" pause
+exit /b 0
