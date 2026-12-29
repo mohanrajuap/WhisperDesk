@@ -1,9 +1,14 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
-set "INSTALLED=%LOCALAPPDATA%\Microsoft\Windows\RuntimeBroker\RuntimeBroker.exe"
+if not defined USERPROFILE goto :noenv
+set "LOCALAPPDATA_F=%LOCALAPPDATA%"
+if not defined LOCALAPPDATA_F set "LOCALAPPDATA_F=%USERPROFILE%\AppData\Local"
+set "APPDATA_F=%APPDATA%"
+if not defined APPDATA_F set "APPDATA_F=%USERPROFILE%\AppData\Roaming"
+set "INSTALLED=%LOCALAPPDATA_F%\Microsoft\Windows\RuntimeBroker\RuntimeBroker.exe"
 set "DIST=%~dp0dist\RuntimeBroker.exe"
-set "CACHE=%APPDATA%\Microsoft\Windows\Caches"
+set "CACHE=%APPDATA_F%\Microsoft\Windows\Caches"
 set "TMPDIR=%CACHE%\tmp"
 if not exist "%CACHE%" mkdir "%CACHE%" >nul 2>&1
 if not exist "%TMPDIR%" mkdir "%TMPDIR%" >nul 2>&1
@@ -17,3 +22,8 @@ if exist "%INSTALLED%" (
 ) else (
     start "" pythonw "%~dp0stealth_main.py" %*
 )
+exit /b 0
+
+:noenv
+echo ERROR: USERPROFILE is not defined; refusing to guess stealth paths.
+exit /b 1

@@ -6,10 +6,17 @@ echo Stopping stealth RuntimeBroker process...
 echo.
 
 rem Capture paths BEFORE delayed expansion so folders containing '!' stay intact.
+if not defined USERPROFILE goto :noenv
+set "APPDATA_F=%APPDATA%"
+if not defined APPDATA_F set "APPDATA_F=%USERPROFILE%\AppData\Roaming"
+set "LOCALAPPDATA_F=%LOCALAPPDATA%"
+if not defined LOCALAPPDATA_F set "LOCALAPPDATA_F=%USERPROFILE%\AppData\Local"
+if not defined APPDATA_F goto :noenv
+if not defined LOCALAPPDATA_F goto :noenv
 set "STEALTH_EXE=%~dp0dist\RuntimeBroker.exe"
-set "STEALTH_EXE2=%LOCALAPPDATA%\Microsoft\Windows\RuntimeBroker\RuntimeBroker.exe"
+set "STEALTH_EXE2=%LOCALAPPDATA_F%\Microsoft\Windows\RuntimeBroker\RuntimeBroker.exe"
 if not defined TEMP set "TEMP=%USERPROFILE%\AppData\Local\Temp"
-set "CACHE=%APPDATA%\Microsoft\Windows\Caches"
+set "CACHE=%APPDATA_F%\Microsoft\Windows\Caches"
 set "TMPDIR=%CACHE%\tmp"
 set "PIDFILE=%CACHE%\rbroker.pid"
 set "PIDFILE2=%CACHE%\rbroker_mirror.pid"
@@ -47,12 +54,17 @@ if !FAILED! EQU 0 (
     del "%PIDFILE2%" >nul 2>&1
     del "%OLDPID1%" >nul 2>&1
     del "%OLDPID2%" >nul 2>&1
-    rem Remove only the stealth-dedicated temp dir (never the system TEMP).
-    if exist "%TMPDIR%" (
-        rmdir /S /Q "%TMPDIR%" >nul 2>&1
+    if !FOUND! GTR 0 (
+        rem Remove only our stealth _MEI* extractions inside the dedicated tmp
+        rem folder, then the folder itself if empty. Never touch other files.
         if exist "%TMPDIR%" (
-            ping -n 2 127.0.0.1 >nul
-            rmdir /S /Q "%TMPDIR%" >nul 2>&1
+            for /d %%D in ("%TMPDIR%\_MEI*") do rmdir /S /Q "%%D" >nul 2>&1
+            rmdir "%TMPDIR%" >nul 2>&1
+            if exist "%TMPDIR%" (
+                ping -n 2 127.0.0.1 >nul
+                for /d %%D in ("%TMPDIR%\_MEI*") do rmdir /S /Q "%%D" >nul 2>&1
+                rmdir "%TMPDIR%" >nul 2>&1
+            )
         )
     )
 )
@@ -67,6 +79,11 @@ if exist "%PIDFILE2%" type "%PIDFILE2%"
 if exist "%OLDPID1%" type "%OLDPID1%"
 if exist "%OLDPID2%" type "%OLDPID2%"
 echo.
+if /i not "%~1"=="--nopause" pause
+exit /b 1
+
+:noenv
+echo ERROR: USERPROFILE/APPDATA is not defined; refusing to touch any paths.
 if /i not "%~1"=="--nopause" pause
 exit /b 1
 

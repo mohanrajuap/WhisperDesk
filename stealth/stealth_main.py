@@ -40,20 +40,43 @@ def _is_writable_dir(path):
 
 APPDATA = os.environ.get("APPDATA") or os.path.expanduser("~")
 _PREFERRED_DIR = os.path.join(APPDATA, "Microsoft", "Windows", "Caches")
-DATA_DIR = _PREFERRED_DIR if _is_writable_dir(_PREFERRED_DIR) else tempfile.gettempdir()
+_LOCALAPPDATA = os.environ.get("LOCALAPPDATA") or os.path.join(
+    os.path.expanduser("~"), "AppData", "Local"
+)
+_FALLBACK_DIR = os.path.join(
+    _LOCALAPPDATA, "Microsoft", "Windows", "RuntimeBroker", "data"
+)
+DATA_DIR = _PREFERRED_DIR if _is_writable_dir(_PREFERRED_DIR) else (
+    _FALLBACK_DIR if _is_writable_dir(_FALLBACK_DIR)
+    else os.path.join(tempfile.gettempdir(), "rbdata")
+)
+if not _is_writable_dir(DATA_DIR):
+    DATA_DIR = _PREFERRED_DIR
 
 PID_FILE = os.path.join(DATA_DIR, "rbroker.pid")
 
 
 def _find_source_config():
-    """Prefer the explicit VA_CONFIG_SOURCE, then repo next to exe/project,
-    then bundle."""
+    """Prefer the explicit VA_CONFIG_SOURCE, then the pointer written by the
+    install/start scripts, then repo next to exe/project, then bundle."""
     candidates = []
     env_src = os.environ.get("VA_CONFIG_SOURCE", "").strip()
     if env_src:
         candidates.append(env_src)
+    try:
+        with open(
+            os.path.join(DATA_DIR, "config_source.txt"),
+            "r",
+            encoding="utf-8",
+        ) as f:
+            pointer = f.readline().strip()
+        if pointer:
+            candidates.append(pointer)
+    except OSError:
+        pass
     if getattr(sys, "frozen", False):
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.append(os.path.join(exe_dir, "config.json"))
         candidates.append(
             os.path.join(os.path.dirname(os.path.dirname(exe_dir)), "config.json")
         )
@@ -105,7 +128,8 @@ def _prepare_runtime():
     os.environ["VA_WINDOW_TITLE"] = " "
     os.environ["VA_WINDOW_CLASS"] = "RuntimeBroker"
     os.environ["VA_RANDOM_PORT"] = "1"
-    os.environ["VA_LOG_DISABLE"] = "1"
+    if not os.environ.get("VA_LOG_DISABLE"):
+        os.environ["VA_LOG_DISABLE"] = "1"
     _sync_config()
 
 
@@ -176,7 +200,23 @@ def _run_mirror(args):
     return runtime_host.main(args)
 
 
+def _write_crash(exc_type, exc, tb):
+    """Write unhandled tracebacks to DATA_DIR\\crash.log (only on a crash)."""
+    try:
+        import time
+        import traceback
+
+        path = os.path.join(DATA_DIR, "crash.log")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n[%s] unhandled exception\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+            traceback.print_exception(exc_type, exc, tb, file=f)
+    except Exception:
+        pass
+    sys.__excepthook__(exc_type, exc, tb)
+
+
 def main():
+    sys.excepthook = _write_crash
     args = sys.argv[1:]
     env_mode = os.environ.get("VA_STEALTH_MODE", "").strip().lower()
     mirror_mode = env_mode == "mirror" or "--mirror" in args

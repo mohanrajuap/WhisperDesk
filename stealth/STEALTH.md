@@ -100,6 +100,12 @@ runs under the same disguised process identity:
 4. **No stealth log file:** `VA_LOG_DISABLE=1` makes `config.py` use a `NullHandler`; `cache.log` is not created or updated in stealth mode. (An old `cache.log` from previous versions is left untouched unless you delete it.)
 5. **Generic version metadata:** `RuntimeBroker.exe` now embeds `RuntimeBroker` as FileDescription/CompanyName/ProductName, version `10.0.0.0`, OriginalFilename `RuntimeBroker.exe`. It is still **NotSigned** — sign with a code-signing certificate if you need a valid signature.
 6. **Hidden PID files:** app/mirror PID files moved to `%APPDATA%\Microsoft\Windows\Caches\rbroker.pid` / `rbroker_mirror.pid`; stop script also checks/cleans legacy `%TEMP%` copies.
+7. **Copy-failure checks:** `install_stealth.bat` and `build_stealth.bat` check `errorlevel` immediately after `copy /Y` and exit non-zero with a clear message if the installed exe could not be written (e.g. it is still running or disk is full).
+8. **Safe data-dir fallback:** if `%APPDATA%\Microsoft\Windows\Caches` is unwritable, `stealth_main.py` uses `%LOCALAPPDATA%\Microsoft\Windows\RuntimeBroker\data` (and only last `%TEMP%\rbdata`), never the shared `Caches\tmp` folder.
+9. **Scoped temp cleanup:** `stop_stealth.bat` removes only `_MEI*` folders inside its dedicated `Caches\tmp` and then the folder itself if empty, and only when at least one process was stopped successfully. It never deletes config/history/state files even if a fallback dir is inside TEMP.
+10. **Environment guards:** all batch scripts guard `USERPROFILE` / `APPDATA` / `LOCALAPPDATA` and refuse to run with unsafe empty-root paths instead of building `\Microsoft\Windows\...` at a drive root.
+11. **Config sync on direct launch:** `install_stealth.bat` and `start_stealth.bat` write `%APPDATA%\Microsoft\Windows\Caches\config_source.txt` pointing at the repo `config.json`; `stealth_main.py` reads that pointer when `VA_CONFIG_SOURCE` is unset, so launching the installed exe directly still syncs config updates (it also checks `config.json` next to the exe).
+12. **Diagnostics:** stealth logging is still off by default, but `start_stealth.bat --log` sets `VA_LOG_DISABLE=0` and enables `cache.log`. Unhandled exceptions are appended to `%APPDATA%\Microsoft\Windows\Caches\crash.log` (only created on a crash).
 
 ## Limitations
 
@@ -127,3 +133,12 @@ No user-mode process is invisible to endpoint/monitoring tools:
   `System32\RuntimeBroker.exe` count unchanged (6 before/after), stale
   `cache.log` preserved.
 - Existing tests: 11 passed.
+
+### Follow-up verification (copy/fallback/pointer/log fixes)
+
+- `install_stealth.bat` now exits nonzero on copy error; normal install still succeeds and writes the `config_source.txt` pointer (`D:\voice_app_exe\stealth\..\config.json`).
+- Pointer lookup unit test passed; `_find_source_config()` resolves the stored repo path without `VA_CONFIG_SOURCE` (direct installed-exe launch).
+- Log toggle unit test: `VA_LOG_DISABLE=1` → `NullHandler`; `VA_LOG_DISABLE=0` (`start_stealth.bat --log`) → `RotatingFileHandler`.
+- DATA_DIR fallback now points to `%LOCALAPPDATA%\Microsoft\Windows\RuntimeBroker\data` before any `%TEMP%\rbdata`, never the `Caches\tmp` extraction folder.
+- Launched both via start scripts from the installed exe: 4 `RuntimeBroker.exe` PIDs from the installed path, `_MEI*` inside `Caches\tmp`, both PID files in Caches.
+- `stop_stealth.bat --nopause`: exit 0, stopped 4 processes, removed only `_MEI*` and the now-empty `tmp` folder; `config.json`, `config_source.txt`, `endpoint.txt`, `stream.txt`, stale `cache.log` preserved; System32 `RuntimeBroker.exe` count remained 6.
